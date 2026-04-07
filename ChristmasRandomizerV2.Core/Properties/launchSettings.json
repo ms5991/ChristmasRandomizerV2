@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "ChristmasRandomizerV2.Core": {
+      "commandName": "Project",
+      "commandLineArgs": "log"
+    }
+  }
+}

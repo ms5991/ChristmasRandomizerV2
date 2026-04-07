@@ -1,5 +1,6 @@
 ﻿using ChristmasRandomizerV2.Core;
 using ChristmasRandomizerV2.Core.Serialization;
+using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Net;
@@ -88,9 +89,11 @@ namespace ChristmasRandomizerV2.ConsoleApp
         {
             ILogger logger = new Logger(this._log);
 
+            string outFile = @"C:\Users\ms599\OneDrive\Documents\Home and Life\Everything else\Christmas\V2\2026.json";
+
             ConfigLoader loader = new ConfigLoader(
-                configFilePath: @"",
-                lastYearsMappingFilePath: @"");
+                configFilePath: @"C:\Users\ms599\OneDrive\Documents\Home and Life\Everything else\Christmas\V2\config.json",
+                lastYearsMappingFilePath: @"C:\Users\ms599\OneDrive\Documents\Home and Life\Everything else\Christmas\V2\2025.json");
 
             Mapping result = new MappingManager(logger, this._maxIterations).Generate(loader.People, loader.Restrictions);
 
@@ -102,7 +105,8 @@ namespace ChristmasRandomizerV2.ConsoleApp
 
             if (this._notify)
             {
-                result.Notify(loader);
+                Guid guid = Guid.NewGuid();
+                result.Notify(loader, guid);
             }
 
             if (this._log)
@@ -112,6 +116,8 @@ namespace ChristmasRandomizerV2.ConsoleApp
                     logger.Log($"[{m.Key.Name}] -> [{m.Value.Name}]");
                 }
             }
+
+            result.SerializeToFile(outFile);
         }
     }
 }

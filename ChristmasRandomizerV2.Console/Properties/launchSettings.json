@@ -1,7 +1,8 @@
 {
   "profiles": {
     "ChristmasRandomizerV2.ConsoleApp": {
-      "commandName": "Project"
+      "commandName": "Project",
+      "commandLineArgs": "notify"
     }
   }
 }

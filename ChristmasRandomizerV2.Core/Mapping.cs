@@ -97,7 +97,7 @@ namespace ChristmasRandomizerV2.Core
         /// their mappings
         /// </summary>
         /// <param name="configs"></param>
-        public void Notify(ConfigLoader configs)
+        public void Notify(ConfigLoader configs, Guid guidForSub)
         {
             using (EmailManager emailManager = new EmailManager(
                 configs.EmailConfig.Username, 
@@ -107,7 +107,7 @@ namespace ChristmasRandomizerV2.Core
             {
                 foreach (KeyValuePair<Person, Person> map in this.mappingData)
                 {
-                    emailManager.Notify(map.Key, map.Value);
+                    emailManager.Notify(map.Key, map.Value, guidForSub);
                 }
             }
         }
