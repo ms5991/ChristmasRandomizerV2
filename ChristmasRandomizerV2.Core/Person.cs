@@ -5,12 +5,14 @@ namespace ChristmasRandomizerV2.Core
 {
     public class Person
     {
-        public string Name { get; set; }
+        public string Name { get; }
 
-        public string EmailAddress { get; set; }
+        public string EmailAddress { get; }
 
         public Person(string name, string emailAddress)
         {
+            if (string.IsNullOrWhiteSpace(name))
+                throw new ArgumentException("A person's name must not be blank.", nameof(name));
             this.Name = name;
             this.EmailAddress = emailAddress;
         }
@@ -28,7 +30,7 @@ namespace ChristmasRandomizerV2.Core
 
         public override int GetHashCode()
         {
-            return this.Name.GetHashCode();
+            return StringComparer.OrdinalIgnoreCase.GetHashCode(this.Name);
         }
 
         public override string ToString()

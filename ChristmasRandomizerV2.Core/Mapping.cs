@@ -26,7 +26,7 @@ namespace ChristmasRandomizerV2.Core
 
         public Mapping()
         {
-            this.mappingData =  new Dictionary<Person, Person>(); 
+            this.mappingData = new Dictionary<Person, Person>();
         }
 
         /// <summary>
@@ -36,7 +36,14 @@ namespace ChristmasRandomizerV2.Core
         /// <param name="to"></param>
         public void Add(Person from, Person to)
         {
-            this.mappingData[from] = to;
+            if (from == null) throw new ArgumentNullException(nameof(from));
+            if (to == null) throw new ArgumentNullException(nameof(to));
+            if (this.mappingData.ContainsKey(from))
+                throw new InvalidOperationException($"Person [{from.Name}] already has a mapping.");
+            foreach (Person recipient in this.mappingData.Values)
+                if (recipient.Equals(to))
+                    throw new InvalidOperationException($"Person [{to.Name}] is already a recipient.");
+            this.mappingData.Add(from, to);
         }
 
         /// <summary>
@@ -100,7 +107,7 @@ namespace ChristmasRandomizerV2.Core
         public void Notify(ConfigLoader configs, Guid guidForSub)
         {
             using (EmailManager emailManager = new EmailManager(
-                configs.EmailConfig.Username, 
+                configs.EmailConfig.Username,
                 configs.EmailConfig.Password,
                 configs.EmailConfig.SmtpServer,
                 configs.EmailConfig.Port))
