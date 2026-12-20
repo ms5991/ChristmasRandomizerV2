@@ -1,1 +1,140 @@
 # ChristmasRandomizerV2
+
+A .NET 9 command-line tool for exact uniform gift assignments, local annual
+history, and separately requested email. No external legacy paths are used and
+no personal data is migrated automatically.
+
+## Install locally
+
+From the repository root, with the .NET 9 SDK installed:
+
+```powershell
+dotnet pack .\ChristmasRandomizerV2.Console\ChristmasRandomizerV2.ConsoleApp.csproj --configuration Release --output .\packages
+dotnet tool install --global ChristmasRandomizerV2.Tool --version 1.0.0 --add-source .\packages
+christmas-randomizer help
+```
+
+For development, run
+`dotnet run --project .\ChristmasRandomizerV2.Console\ChristmasRandomizerV2.ConsoleApp.csproj --no-launch-profile -- help`.
+
+## Workflow
+
+All commands accept `--data-dir PATH` before or after the command. Otherwise
+state lives in the current user's application-data directory, as reported by
+`christmas-randomizer path`. There is no dependency on a launch profile.
+
+```powershell
+christmas-randomizer init
+christmas-randomizer import-config --file .\participants.json
+christmas-randomizer import --year 2024 --file .\history-2024.json
+christmas-randomizer import --year 2025 --file .\history-2025.json
+christmas-randomizer generate --year 2026 --exclude-years 2
+christmas-randomizer list
+christmas-randomizer show --year 2026
+christmas-randomizer notify --year 2026 --send
+```
+
+`init` creates only a synthetic, safe configuration template in state and refuses
+an existing configuration. Replace the template with `import-config` before
+real use. Configuration imports preserve annual history, replace participant
+configuration, and ignore the legacy top-level SMTP `email` object entirely.
+Never place SMTP credentials in configuration or state.
+
+The legacy configuration shape is:
+
+```json
+{
+  "names": [
+    { "name": "Alex", "email": "alex@example.org" },
+    { "name": "Blair", "email": "blair@example.org" },
+    { "name": "Casey", "email": "casey@example.org" }
+  ],
+  "restrictions": []
+}
+```
+
+Restrictions have the shape `{"person":"Alex","cannotHave":"Blair"}` and are
+directional. Names are canonicalized using case-insensitive ordinal identity;
+blank names, leading/trailing whitespace and duplicate identities are rejected.
+
+History imports use
+`{"mapping":[{"person":"Alex","has":"Blair"},{"person":"Blair","has":"Casey"},{"person":"Casey","has":"Alex"}]}`.
+Each participant must appear exactly once as giver and recipient; self-pairs
+are invalid. Historical participants may differ from the current configuration.
+An existing year cannot be imported again, regenerated, or dry-run rerolled.
+
+Generation defaults to the current **local calendar year**. `--exclude-years 1`
+(the default) excludes exactly Y-1; `--exclude-years 2` excludes exactly Y-1 and
+Y-2, not the latest available files. These directional exclusions are unioned
+with explicit restrictions. Historical pairs involving departed participants
+are ignored. Missing selected calendar years fail with guidance; for a first
+run or deliberately incomplete history use `--allow-missing-history`.
+
+`generate --dry-run` prints a fresh candidate without writing state or sending
+email. Normal generation saves the complete mapping first and prints only
+metadata. Assignment details appear only with explicit `show --year YEAR` or
+`--dry-run`. `list` prints years, counts, run IDs and notification status.
+Unknown, duplicate, incomplete or inappropriate arguments fail with a nonzero
+exit code.
+
+### Uniformity and limits
+
+The Core generator samples uniformly among all feasible complete assignments
+using exact completion counts, rather than shuffled retries. The exponential
+dynamic program is intentionally capped at **20 residual participants** after
+required assignments are removed. This favors auditable exact uniformity for
+small groups over large-group scalability. Impossible constraints fail without
+saving a partial mapping.
+
+### Explicit email only
+
+`notify --year YEAR --send` is the only SMTP entry point. Every saved giver and
+gift recipient must still exist in the current configuration. It validates every
+giver's email and preflights SMTP settings before changing status or sending
+anything. Invalid settings leave `not-sent`, so they can be corrected safely.
+SMTP settings are resolved only during this explicit delivery from environment variables:
+
+- `CHRISTMAS_SMTP_HOST`
+- `CHRISTMAS_SMTP_PORT` (default `587`)
+- `CHRISTMAS_SMTP_USERNAME`
+- `CHRISTMAS_SMTP_PASSWORD`
+- `CHRISTMAS_SMTP_FROM` (optional; defaults to username)
+
+Provide these securely outside source control. SMTP uses TLS; subjects include
+the saved year and run ID. No command prints SMTP credentials or raw diagnostic
+contents. The initialized `.invalid` addresses cannot be notified.
+
+The saved mapping always precedes email. Status is durably changed from
+`not-sent` to `started` **before** SMTP delivery and to `sent` only after all sends
+succeed. Any delivery failure, interruption, or uncertain final save leaves
+`started`; automatic retries of `started` and `sent` runs are refused. Manual
+resolution requires checking actual deliveries before any deliberate state
+repair. SMTP cannot guarantee exactly-once delivery.
+
+## State and tests
+
+The credential-free camelCase state has schema version `1`, a revision for
+optimistic concurrency, `configuration` (`names` and `restrictions`), and
+`assignments` (`year`, `runId`, `mapping`, `notificationStatus`). Participant
+emails and assignment details are still private data: protect and back up the
+per-user state directory. State persistence validates data and uses atomic
+replacement; do not modify state concurrently with a command.
+
+`IStateStore.Load()` and `Save(StateSnapshot)` separate storage from assignment
+and history policy. A future database implementation can replace
+`JsonStateStore` without changing that policy. Implementations must reject
+stale revisions and commit a complete snapshot atomically; a successful save
+updates the caller's revision. The JSON implementation takes an exclusive
+writer lock and flushes a sibling temporary file before replacement.
+
+CLI tests use synthetic configuration/history, in-memory stores and fake
+delivery, plus freshly created synthetic directories for JSON-store notification
+integration tests; they never require credentials or a network:
+
+```powershell
+dotnet build .\ChristmasRandomizerV2.sln --configuration Release
+dotnet test .\ChristmasRandomizerV2.sln --configuration Release
+dotnet test .\ChristmasRandomizerV2.Algorithm.Tests\ChristmasRandomizerV2.Algorithm.Tests.csproj --filter FullyQualifiedName~CountsMatchBruteForceForEveryFourPersonExclusionGraph
+dotnet test .\ChristmasRandomizerV2.Persistence.Tests\ChristmasRandomizerV2.Persistence.Tests.csproj --filter FullyQualifiedName~StaleWriterCannotReplaceNewerSnapshot
+dotnet test .\ChristmasRandomizerV2.Tool.Tests\ChristmasRandomizerV2.Tool.Tests.csproj --filter FullyQualifiedName~CliApplicationTests
+```

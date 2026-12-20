@@ -1,0 +1,504 @@
+using ChristmasRandomizerV2.ConsoleApp;
+using ChristmasRandomizerV2.Core.Persistence;
+using Xunit;
+
+namespace ChristmasRandomizerV2.Tool.Tests;
+
+public sealed class CliApplicationTests
+{
+    [Fact]
+    public void OneYearExcludesOnlyPreviousCalendarYearAndExplicitDirectionalRestrictions()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2025, 1));
+        store.State.Assignments.Add(Annual(2024, 3));
+        store.State.Configuration.Restrictions.Add(new ExcludedPair { Person = "a", CannotHave = "c" });
+        var result = Run(store, "generate", "--year", "2026");
+        Assert.Equal(0, result.Code);
+        var generated = store.State.Assignments.Single(a => a.Year == 2026);
+        Assert.DoesNotContain(generated.Mapping, p => p.Person == "A" && p.Has == "B");
+        Assert.DoesNotContain(generated.Mapping, p => p.Person == "A" && p.Has == "C");
+        Assert.Contains(generated.Mapping, p => p.Person == "A" && p.Has == "D");
+        Assert.DoesNotContain(" -> ", result.Output);
+        Assert.Equal(1, store.Saves);
+    }
+
+    [Fact]
+    public void TwoYearsUnionBothCalendarYears()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2025, 1));
+        store.State.Assignments.Add(Annual(2024, 2));
+        Assert.Equal(0, Run(store, "generate", "--year", "2026", "--exclude-years", "2").Code);
+        Assert.Equal(Annual(2026, 3).Mapping.Select(p => (p.Person, p.Has)),
+            store.State.Assignments.Single(a => a.Year == 2026).Mapping
+                .OrderBy(p => p.Person).Select(p => (p.Person, p.Has)));
+    }
+
+    [Fact]
+    public void MissingCalendarYearIsNotReplacedByLatestAvailableHistory()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2023, 1));
+        var failure = Run(store, "generate", "--year", "2026");
+        Assert.Equal(1, failure.Code);
+        Assert.Contains("2025", failure.Error);
+        Assert.Contains("--allow-missing-history", failure.Error);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal(0, Run(store, "generate", "--year", "2026", "--allow-missing-history").Code);
+    }
+
+    [Fact]
+    public void BothMissingYearsRequireExplicitOverride()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2025, 1));
+        Assert.Equal(1, Run(store, "generate", "--year", "2026", "--exclude-years", "2").Code);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal(0, Run(store, "generate", "--year", "2026", "--exclude-years", "2",
+            "--allow-missing-history").Code);
+    }
+
+    [Fact]
+    public void DepartedHistoricalParticipantsAreIgnoredAndCaseIsCanonical()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(new AnnualAssignment
+        {
+            Year = 2025,
+            RunId = Guid.NewGuid(),
+            Mapping = [
+                Pair("a", "Left"), Pair("Left", "a"), Pair("b", "Gone"),
+                Pair("Gone", "b"), Pair("c", "d"), Pair("d", "c")
+            ]
+        });
+        Assert.Equal(0, Run(store, "generate", "--year", "2026").Code);
+        var mapping = store.State.Assignments.Single(a => a.Year == 2026).Mapping;
+        Assert.All(mapping, p => Assert.Contains(p.Person, new[] { "A", "B", "C", "D" }));
+        Assert.DoesNotContain(mapping, p => p.Person == "C" && p.Has == "D");
+        Assert.DoesNotContain(mapping, p => p.Person == "D" && p.Has == "C");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExistingYearCannotBeRerolledEvenAsDryRun(bool dryRun)
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2026, 1));
+        var args = new List<string> { "generate", "--year", "2026", "--allow-missing-history" };
+        if (dryRun) args.Add("--dry-run");
+        Assert.Equal(1, Run(store, args.ToArray()).Code);
+        Assert.Equal(0, store.Saves);
+        Assert.Single(store.State.Assignments);
+    }
+
+    [Fact]
+    public void DryRunPrintsAssignmentsWithoutSavingOrSending()
+    {
+        var store = Configured();
+        var sender = new FakeSender();
+        var result = Run(store, sender, "generate", "--allow-missing-history", "--dry-run");
+        Assert.Equal(0, result.Code);
+        Assert.Contains(" -> ", result.Output);
+        Assert.Empty(store.State.Assignments);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal(0, sender.Calls);
+    }
+
+    [Fact]
+    public void DefaultYearUsesInjectedLocalClock()
+    {
+        var store = Configured();
+        Assert.Equal(0, Run(store, "generate", "--allow-missing-history").Code);
+        Assert.Equal(2026, Assert.Single(store.State.Assignments).Year);
+    }
+
+    [Fact]
+    public void UnsupportedResidualGroupFailsClearlyWithoutSaving()
+    {
+        var store = Configured();
+        store.State.Configuration.Names = Enumerable.Range(1, 21)
+            .Select(i => new Participant { Name = $"Synthetic{i}", Email = $"synthetic{i}@example.org" }).ToList();
+        var result = Run(store, "generate", "--allow-missing-history");
+        Assert.Equal(1, result.Code);
+        Assert.Contains("20 residual participants", result.Error);
+        Assert.Empty(store.State.Assignments);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Theory]
+    [InlineData("generate", "--year")]
+    [InlineData("generate", "--year", "2026", "--year", "2027")]
+    [InlineData("generate", "--year", "0")]
+    [InlineData("generate", "--year", "abc")]
+    [InlineData("generate", "--exclude-years", "3")]
+    [InlineData("generate", "--unknown")]
+    [InlineData("show")]
+    [InlineData("notify", "--year", "2026")]
+    [InlineData("list", "--dry-run")]
+    [InlineData("init", "extra")]
+    [InlineData("unknown")]
+    [InlineData("import-config")]
+    [InlineData("import", "--year", "2026")]
+    [InlineData("path", "--data-dir")]
+    [InlineData("--data-dir", "synthetic", "path", "--data-dir", "other")]
+    public void InvalidArgumentsFailWithoutWrites(params string[] args)
+    {
+        var store = Configured();
+        var result = Run(store, args);
+        Assert.Equal(1, result.Code);
+        Assert.NotEmpty(result.Error);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Fact]
+    public void GlobalDirectoryIsAcceptedInEitherPositionWithoutLoadingState()
+    {
+        var store = Configured();
+        var first = Run(store, "--data-dir", "synthetic-state", "path");
+        var last = Run(store, "path", "--data-dir", "synthetic-state");
+        Assert.Equal(0, first.Code);
+        Assert.Equal(first.Output, last.Output);
+        Assert.Equal(Path.GetFullPath("synthetic-state"), first.Output.Trim());
+        Assert.Equal(0, store.Loads);
+    }
+
+    [Fact]
+    public void InitCreatesSafeTemplateAndRefusesOverwrite()
+    {
+        var store = new MemoryStore();
+        Assert.Equal(0, Run(store, "init").Code);
+        Assert.All(store.State.Configuration.Names, p => Assert.EndsWith("@example.invalid", p.Email));
+        Assert.Equal(1, Run(store, "init").Code);
+        Assert.Equal(1, store.Saves);
+    }
+
+    [Fact]
+    public void LegacyConfigImportIgnoresEmailSettingsAndPreservesHistory()
+    {
+        using var file = new SyntheticFile("""
+            {"names":[{"name":"A","email":"a@example.org"},{"name":"B","email":"b@example.org"}],
+             "restrictions":[{"person":"a","cannotHave":"B"}],
+             "email":{"username":"synthetic-secret","password":"synthetic-password","smtpServer":"synthetic-host"}}
+            """);
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2023, 1));
+        var result = Run(store, "import-config", "--file", file.Path);
+        Assert.Equal(0, result.Code);
+        Assert.Equal(2, store.State.Configuration.Names.Count);
+        Assert.Single(store.State.Assignments);
+        Assert.DoesNotContain("synthetic-secret", result.Output + result.Error);
+        Assert.DoesNotContain("synthetic-password", System.Text.Json.JsonSerializer.Serialize(store.State));
+    }
+
+    [Theory]
+    [InlineData("""{"names":[{"name":"A"},{"name":"a"}],"restrictions":[]}""")]
+    [InlineData("""{"names":[{"name":"A"},{"name":"B"}],"restrictions":[{"person":"A","cannotHave":"Missing"}]}""")]
+    [InlineData("""{"names":[{"name":" A"},{"name":"B"}],"restrictions":[]}""")]
+    [InlineData("""{"names":null,"restrictions":[]}""")]
+    [InlineData("""{"names":[{"name":"A"},{"name":"B"}],"restrictions":null}""")]
+    [InlineData("""{"names":[{"name":"A"},{"name":"B"}],"email":{"password":"synthetic-secret"}""")]
+    public void InvalidConfigImportsAreSanitizedAndDoNotSave(string json)
+    {
+        using var file = new SyntheticFile(json);
+        var store = Configured();
+        var result = Run(store, "import-config", "--file", file.Path);
+        Assert.Equal(1, result.Code);
+        Assert.Equal(0, store.Saves);
+        Assert.DoesNotContain("synthetic-secret", result.Error);
+    }
+
+    [Fact]
+    public void HistoricalImportAllowsDepartedNamesButRefusesExistingYear()
+    {
+        using var file = new SyntheticFile("""{"mapping":[{"person":"Departed","has":"Other"},{"person":"Other","has":"Departed"}]}""");
+        var store = Configured();
+        Assert.Equal(0, Run(store, "import", "--year", "2020", "--file", file.Path).Code);
+        Assert.Equal("not-sent", Assert.Single(store.State.Assignments).NotificationStatus);
+        Assert.Equal(1, Run(store, "import", "--year", "2020", "--file", file.Path).Code);
+        Assert.Equal(1, store.Saves);
+    }
+
+    [Theory]
+    [InlineData("""{"mapping":[{"person":"A","has":"A"},{"person":"B","has":"B"}]}""")]
+    [InlineData("""{"mapping":[{"person":"A","has":"B"},{"person":"a","has":"C"}]}""")]
+    [InlineData("""{"mapping":[{"person":"A","has":"B"},{"person":"C","has":"B"}]}""")]
+    [InlineData("""{"mapping":[{"person":"A","has":"B"},{"person":"B","has":"C"}]}""")]
+    [InlineData("""{"mapping":[]}""")]
+    [InlineData("""{"mapping":null}""")]
+    [InlineData("""{"mapping":[null,{"person":"B","has":"A"}]}""")]
+    public void InvalidHistoryCannotBeImported(string json)
+    {
+        using var file = new SyntheticFile(json);
+        var store = Configured();
+        Assert.Equal(1, Run(store, "import", "--year", "2025", "--file", file.Path).Code);
+        Assert.Empty(store.State.Assignments);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Fact]
+    public void ShowIsExplicitAndListContainsMetadataOnly()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2025, 1));
+        var list = Run(store, "list");
+        Assert.Equal(0, list.Code);
+        Assert.Contains("2025: 4 assignments; not-sent", list.Output);
+        Assert.DoesNotContain(" -> ", list.Output);
+        Assert.Contains("A -> B", Run(store, "show", "--year", "2025").Output);
+        Assert.Equal(1, Run(store, "show", "--year", "2000").Code);
+    }
+
+    [Fact]
+    public void NotifyPersistsStartedBeforeSendingAndSentAfterwards()
+    {
+        var store = Configured();
+        var annual = Annual(2026, 1);
+        store.State.Assignments.Add(annual);
+        var sender = new FakeSender
+        {
+            OnSend = messages =>
+            {
+                Assert.Equal(new[] { "started" }, store.SavedStatuses);
+                Assert.Equal("started", annual.NotificationStatus);
+                Assert.All(messages, m =>
+                {
+                    Assert.Equal(2026, m.Year);
+                    Assert.Equal(annual.RunId, m.RunId);
+                });
+            }
+        };
+        Assert.Equal(0, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(new[] { "started", "sent" }, store.SavedStatuses);
+        Assert.Equal(1, sender.Calls);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, sender.Calls);
+    }
+
+    [Fact]
+    public void NotificationFailureRemainsStartedAndRefusesRetryWithSanitizedError()
+    {
+        var store = Configured();
+        var annual = Annual(2026, 1);
+        store.State.Assignments.Add(annual);
+        var sender = new FakeSender { OnSend = _ => throw new Exception("synthetic-password") };
+        var result = Run(store, sender, "notify", "--year", "2026", "--send");
+        Assert.Equal(1, result.Code);
+        Assert.Contains("manual resolution", result.Error);
+        Assert.DoesNotContain("synthetic-password", result.Error);
+        Assert.Equal("started", annual.NotificationStatus);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, sender.Calls);
+        Assert.Equal(new[] { "started" }, store.SavedStatuses);
+    }
+
+    [Fact]
+    public void InvalidEmailAnywherePreventsAllSendingAndStatusWrites()
+    {
+        var store = Configured();
+        store.State.Configuration.Names.Last().Email = "not-an-address";
+        store.State.Assignments.Add(Annual(2026, 1));
+        var sender = new FakeSender();
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(0, sender.Calls);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal("not-sent", store.State.Assignments.Single().NotificationStatus);
+    }
+
+    [Fact]
+    public void FailureToPersistStartedPreventsSending()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2026, 1));
+        store.FailOnSave = 1;
+        var sender = new FakeSender();
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(0, sender.Calls);
+    }
+
+    [Fact]
+    public void PreflightFailureLeavesNotSentWithoutSavingOrSending()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2026, 1));
+        var sender = new FakeSender { OnPrepare = _ => throw new Exception("synthetic-secret") };
+        var result = Run(store, sender, "notify", "--year", "2026", "--send");
+        Assert.Equal(1, result.Code);
+        Assert.Contains("preflight", result.Error);
+        Assert.DoesNotContain("synthetic-secret", result.Error);
+        Assert.Equal(1, sender.Prepares);
+        Assert.Equal(0, sender.Calls);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal("not-sent", store.State.Assignments.Single().NotificationStatus);
+    }
+
+    [Fact]
+    public void DepartedGiftRecipientPreventsNotificationBeforePreflight()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(new AnnualAssignment
+        {
+            Year = 2020,
+            RunId = Guid.NewGuid(),
+            Mapping = [Pair("A", "Departed"), Pair("Departed", "A")]
+        });
+        var sender = new FakeSender();
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2020", "--send").Code);
+        Assert.Equal(0, sender.Prepares);
+        Assert.Equal(0, sender.Calls);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Fact]
+    public void RealJsonStorePersistsStartedBeforeSendThenSent()
+    {
+        using var directory = new SyntheticDirectory();
+        var store = new JsonStateStore(directory.Path);
+        var initial = Configured().State;
+        initial.Assignments.Add(Annual(2026, 1));
+        store.Save(initial);
+        var sender = new FakeSender
+        {
+            OnPrepare = _ => Assert.Equal("not-sent", store.Load().Assignments.Single().NotificationStatus),
+            OnSend = _ => Assert.Equal("started", store.Load().Assignments.Single().NotificationStatus)
+        };
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, CliApplication.Run(["notify", "--year", "2026", "--send"],
+            output, error, store, sender));
+        Assert.Equal(1, sender.Calls);
+        Assert.Equal("sent", new JsonStateStore(directory.Path).Load().Assignments.Single().NotificationStatus);
+    }
+
+    [Fact]
+    public void RealJsonStorePreservesStartedAfterFailureAndRefusesFreshProcessRetry()
+    {
+        using var directory = new SyntheticDirectory();
+        var store = new JsonStateStore(directory.Path);
+        var initial = Configured().State;
+        initial.Assignments.Add(Annual(2026, 1));
+        store.Save(initial);
+        var sender = new FakeSender { OnSend = _ => throw new IOException("synthetic-secret") };
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, CliApplication.Run(["notify", "--year", "2026", "--send"],
+            output, error, store, sender));
+        var reopened = new JsonStateStore(directory.Path);
+        Assert.Equal("started", reopened.Load().Assignments.Single().NotificationStatus);
+        Assert.DoesNotContain("synthetic-secret", error.ToString());
+        Assert.Equal(1, CliApplication.Run(["notify", "--year", "2026", "--send"],
+            output, error, reopened, sender));
+        Assert.Equal(1, sender.Calls);
+        Assert.Equal(1, sender.Prepares);
+    }
+
+    [Fact]
+    public void FailureToPersistSentLeavesDurableStartedAndRefusesRetry()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2026, 1));
+        store.FailOnSave = 2;
+        var sender = new FakeSender();
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal("started", store.State.Assignments.Single().NotificationStatus);
+        Assert.Equal(new[] { "started" }, store.SavedStatuses);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, sender.Calls);
+    }
+
+    private static MemoryStore Configured() => new()
+    {
+        State = new StateSnapshot
+        {
+            Configuration = new StateConfiguration
+            {
+                Names = new[] { "A", "B", "C", "D" }
+                    .Select(n => new Participant { Name = n, Email = $"{n.ToLowerInvariant()}@example.org" }).ToList()
+            }
+        }
+    };
+
+    private static AnnualAssignment Annual(int year, int shift)
+    {
+        string[] names = ["A", "B", "C", "D"];
+        return new AnnualAssignment
+        {
+            Year = year,
+            RunId = Guid.NewGuid(),
+            Mapping = names.Select((n, i) => Pair(n, names[(i + shift) % names.Length])).ToList()
+        };
+    }
+
+    private static AssignmentPair Pair(string person, string has) => new() { Person = person, Has = has };
+
+    private static (int Code, string Output, string Error) Run(MemoryStore store, params string[] args) =>
+        Run(store, new FakeSender(), args);
+
+    private static (int Code, string Output, string Error) Run(MemoryStore store,
+        FakeSender sender, params string[] args)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        int code = CliApplication.Run(args, output, error, store, sender, () => new DateTime(2026, 12, 1));
+        return (code, output.ToString(), error.ToString());
+    }
+
+    private sealed class MemoryStore : IStateStore
+    {
+        public StateSnapshot State { get; set; } = new();
+        public int Loads { get; private set; }
+        public int Saves { get; private set; }
+        public int FailOnSave { get; set; }
+        public List<string> SavedStatuses { get; } = [];
+        public StateSnapshot Load() { Loads++; return State; }
+        public void Save(StateSnapshot state)
+        {
+            Saves++;
+            if (Saves == FailOnSave) throw new IOException("synthetic-persistence-error");
+            State = state;
+            if (state.Assignments.Count > 0)
+                SavedStatuses.Add(state.Assignments.Last().NotificationStatus);
+        }
+    }
+
+    private sealed class FakeSender : INotificationSender
+    {
+        public int Prepares { get; private set; }
+        public int Calls { get; private set; }
+        public Action<IReadOnlyList<AssignmentNotification>> OnPrepare { get; init; }
+        public Action<IReadOnlyList<AssignmentNotification>> OnSend { get; init; }
+        public void Prepare(IReadOnlyList<AssignmentNotification> notifications)
+        {
+            Prepares++;
+            OnPrepare?.Invoke(notifications);
+        }
+        public void Send(IReadOnlyList<AssignmentNotification> notifications)
+        {
+            Calls++;
+            OnSend?.Invoke(notifications);
+        }
+    }
+
+    private sealed class SyntheticDirectory : IDisposable
+    {
+        public string Path { get; } =
+            System.IO.Path.Combine(Environment.CurrentDirectory, $"synthetic-cli-{Guid.NewGuid():N}");
+        public SyntheticDirectory() => Directory.CreateDirectory(Path);
+        public void Dispose() => Directory.Delete(Path, true);
+    }
+
+    private sealed class SyntheticFile : IDisposable
+    {
+        private readonly string directory;
+        public string Path { get; }
+        public SyntheticFile(string content)
+        {
+            directory = System.IO.Path.Combine(Environment.CurrentDirectory, $"synthetic-cli-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(directory);
+            Path = System.IO.Path.Combine(directory, "import.json");
+            File.WriteAllText(Path, content);
+        }
+        public void Dispose() => Directory.Delete(directory, true);
+    }
+}
