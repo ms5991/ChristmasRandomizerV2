@@ -53,6 +53,37 @@ All commands accept `--data-dir PATH` before or after the command. Otherwise
 state lives in the current user's application-data directory, as reported by
 `christmas-randomizer path`. There is no dependency on a launch profile.
 
+### One backing-data directory
+
+Put participant/restriction settings and the nested `email` object in
+`config.json`, and history files in `years\YYYY.json` beneath your directory.
+Use the JSON shapes below. No separate import commands are necessary:
+
+```powershell
+christmas-randomizer generate --data-dir .\gift-data --exclude-years 2
+christmas-randomizer list --data-dir .\gift-data
+christmas-randomizer show --data-dir .\gift-data --year 2026
+christmas-randomizer notify --data-dir .\gift-data --year 2026 --send
+```
+
+With an explicit `--data-dir`, `generate`, `show`, `list`, and `notify` load
+`config.json` if present and all `years\*.json` files. Filenames must be exactly
+four digits from `0001.json` through `9999.json`. The current config replaces
+the participant settings loaded from state; if absent, existing state settings
+remain usable. Missing history follows the calendar-year rules below.
+Malformed files and history that differs from an already saved year fail
+without writing or sending. Matching history never resets saved delivery status.
+
+Generated assignments and notification status are stored atomically in
+`state.json` in the same directory; input files are never modified. Read-only
+commands and dry runs do not persist imported history (its run IDs become
+durable on the next successful write). SMTP credentials stay only in
+`config.json`, not state. Email settings are validated only during explicit
+notification preflight. `notify --file PATH` can override the directory's
+configuration file for SMTP.
+
+### Explicit imports (still supported)
+
 ```powershell
 christmas-randomizer init
 christmas-randomizer import-config --file .\participants.json
@@ -125,7 +156,8 @@ saving a partial mapping.
 
 ### Explicit email only
 
-`notify --year YEAR --send --file PATH` is the only SMTP entry point. Every saved giver and
+`notify --year YEAR --send` is the only SMTP entry point. Use `--data-dir PATH`
+to read its `config.json`, or supply `--file PATH` explicitly. Every saved giver and
 gift recipient must still exist in the current configuration. It validates every
 giver's email and preflights SMTP settings before changing status or sending
 anything. Invalid settings leave `not-sent`, so they can be corrected safely.

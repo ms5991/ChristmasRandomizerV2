@@ -30,8 +30,10 @@ public static class CliApplication
                       show --year YEAR
                       list
                       path
-                      notify --year YEAR --send --file PATH
+                      notify --year YEAR --send [--file PATH]
                     --data-dir is accepted before or after any command.
+                    With --data-dir, load config.json and years\YYYY.json directly.
+                    Notify defaults to that directory's config.json; --file overrides it.
                     Generate defaults to the current local year and excludes Y-1.
                     First run: import history or explicitly use --allow-missing-history.
                     Assignments are printed only by show or generate --dry-run.
@@ -48,6 +50,9 @@ public static class CliApplication
             }
             store ??= new JsonStateStore(directory);
             StateSnapshot state = store.Load();
+            if (options.DataDirectory != null &&
+                options.Command is "generate" or "show" or "list" or "notify")
+                LoadDirectory(directory, state);
             switch (options.Command)
             {
                 case "init":
@@ -97,7 +102,10 @@ public static class CliApplication
                 case "notify":
                     if (!options.Has("--send"))
                         throw new CliException("Email requires explicit --send.");
-                    string notificationFile = options.Required("--file");
+                    string notificationFile = options.Get("--file") ??
+                        (options.DataDirectory != null
+                            ? Path.Combine(directory, "config.json")
+                            : options.Required("--file"));
                     Notify(Find(state, options.Year()), state, store,
                         sender ?? new SmtpNotificationSender(notificationFile), output);
                     break;
@@ -116,13 +124,59 @@ public static class CliApplication
         }
     }
 
-    private static T ReadImport<T>(string path) where T : class
+    private static void LoadDirectory(string directory, StateSnapshot state)
+    {
+        string configurationPath = Path.Combine(directory, "config.json");
+        StateConfiguration configuration = ReadImport<StateConfiguration>(configurationPath, allowMissing: true);
+        if (configuration != null)
+            ValidateConfiguration(configuration);
+        else
+            configuration = state.Configuration;
+        string yearsPath = Path.Combine(directory, "years");
+        var imported = new List<AnnualAssignment>();
+        var years = new HashSet<int>();
+        string[] files;
+        try { files = Directory.GetFiles(yearsPath, "*.json"); }
+        catch (DirectoryNotFoundException) { files = []; }
+        foreach (string file in files.OrderBy(p => p, StringComparer.Ordinal))
+        {
+            string text = Path.GetFileNameWithoutExtension(file);
+            if (text.Length != 4 || text.Any(c => c < '0' || c > '9') ||
+                !int.TryParse(text, out int year) || year < 1 || !years.Add(year))
+                throw new CliException("History filenames must be unique years in YYYY.json format (0001 through 9999).");
+            var history = ReadImport<LegacyMapping>(file);
+            ValidateMapping(history.Mapping);
+            var saved = state.Assignments.SingleOrDefault(a => a.Year == year);
+            if (saved != null)
+            {
+                var pairs = saved.Mapping.ToDictionary(p => p.Person, p => p.Has,
+                    StringComparer.OrdinalIgnoreCase);
+                if (pairs.Count != history.Mapping.Count || history.Mapping.Any(p =>
+                    !pairs.TryGetValue(p.Person, out string recipient) ||
+                    !string.Equals(recipient, p.Has, StringComparison.OrdinalIgnoreCase)))
+                    throw new CliException($"History for {year} conflicts with saved assignments; overwrites are refused.");
+                continue;
+            }
+            imported.Add(new AnnualAssignment
+            {
+                Year = year,
+                RunId = Guid.NewGuid(),
+                Mapping = history.Mapping
+            });
+        }
+        state.Configuration = configuration;
+        state.Assignments.AddRange(imported);
+    }
+
+    private static T ReadImport<T>(string path, bool allowMissing = false) where T : class
     {
         try
         {
             return JsonSerializer.Deserialize<T>(File.ReadAllText(path), ImportOptions)
                 ?? throw new CliException("Invalid import format.");
         }
+        catch (FileNotFoundException) when (allowMissing) { return null; }
+        catch (DirectoryNotFoundException) when (allowMissing) { return null; }
         catch (CliException) { throw; }
         catch (Exception) { throw new CliException("Unable to read import; check the file and expected JSON format."); }
     }
