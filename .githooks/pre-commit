@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+    echo "Commit blocked: install Gitleaks and ensure it is on PATH (see README.md)." >&2
+    exit 1
+fi
+
+exec gitleaks git --staged --redact --no-banner

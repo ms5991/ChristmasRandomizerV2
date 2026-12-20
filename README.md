@@ -17,6 +17,36 @@ christmas-randomizer help
 For development, run
 `dotnet run --project .\ChristmasRandomizerV2.Console\ChristmasRandomizerV2.ConsoleApp.csproj --no-launch-profile -- help`.
 
+## Pre-commit secrets scanning
+
+Install [Gitleaks](https://github.com/gitleaks/gitleaks#installing) (v8.19.0
+or newer) and enable the tracked Git hooks once per clone. On Windows:
+
+```powershell
+winget install --id Gitleaks.Gitleaks --exact --source winget
+# Open a new terminal after installation so PATH includes Gitleaks.
+gitleaks version
+git config --local core.hooksPath .githooks
+```
+
+On macOS, install with `brew install gitleaks`; on Linux, use an official
+release binary. Then run the same `git config` command. On macOS/Linux, also
+run `chmod +x .githooks/pre-commit` if the hook is not executable.
+
+The hook scans only staged changes before each commit, including partially
+staged files, using Gitleaks' default detection rules. Findings are redacted.
+A finding, scanner error, or missing Gitleaks executable blocks the commit.
+Remove any detected credentials from the staged content and revoke or rotate
+real exposed credentials before retrying. Hooks are local safeguards, not a
+scan of existing history or a substitute for server-side protection; Git's
+`--no-verify` bypasses them. This setup replaces any existing `core.hooksPath`.
+
+To run the same check manually:
+
+```powershell
+gitleaks git --staged --redact --no-banner
+```
+
 ## Workflow
 
 All commands accept `--data-dir PATH` before or after the command. Otherwise
