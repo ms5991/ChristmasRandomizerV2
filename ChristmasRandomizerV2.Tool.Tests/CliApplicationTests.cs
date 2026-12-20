@@ -535,6 +535,199 @@ public sealed class CliApplicationTests
         Assert.Equal(0, deliveries);
     }
 
+    [Fact]
+    public void DirectoryLoadsConfigurationAndBothYearsWithoutImportsAndPersistsTogether()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var sender = new FakeSender();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, CliApplication.Run(
+            ["--data-dir", directory.Path, "generate", "--year", "2026", "--exclude-years", "2"],
+            output, error, sender: sender));
+        var saved = new JsonStateStore(directory.Path).Load();
+        Assert.Equal(3, saved.Assignments.Count);
+        Assert.Equal(Annual(2026, 3).Mapping.Select(p => (p.Person, p.Has)),
+            saved.Assignments.Single(a => a.Year == 2026).Mapping.OrderBy(p => p.Person).Select(p => (p.Person, p.Has)));
+        Assert.DoesNotContain(" -> ", output.ToString());
+        Assert.DoesNotContain("synthetic-password", File.ReadAllText(Path.Combine(directory.Path, "state.json")));
+        Assert.Equal(0, sender.Prepares);
+        Assert.Equal(0, sender.Calls);
+        Assert.Equal(1, CliApplication.Run(
+            ["generate", "--data-dir", directory.Path, "--year", "2026", "--dry-run"],
+            output, error));
+        Assert.Equal(saved.Revision, new JsonStateStore(directory.Path).Load().Revision);
+    }
+
+    [Theory]
+    [InlineData("list")]
+    [InlineData("show")]
+    [InlineData("generate")]
+    public void DirectoryReadOnlyCommandsAndDryRunDoNotWriteInputsOrState(string command)
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        string configuration = File.ReadAllText(Path.Combine(directory.Path, "config.json"));
+        var args = new List<string> { command, "--data-dir", directory.Path };
+        if (command == "show") args.AddRange(["--year", "2025"]);
+        if (command == "generate") args.AddRange(["--year", "2026", "--dry-run"]);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, CliApplication.Run(args.ToArray(), output, error));
+        Assert.False(File.Exists(Path.Combine(directory.Path, "state.json")));
+        Assert.Equal(configuration, File.ReadAllText(Path.Combine(directory.Path, "config.json")));
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(directory.Path, "years")).Length);
+        Assert.Equal(command != "list", output.ToString().Contains(" -> "));
+    }
+
+    [Theory]
+    [InlineData("2025.json", """{"mapping":[{"person":"A","has":"A"}]}""")]
+    [InlineData("2025.json", """{"mapping":"synthetic-password"}""")]
+    [InlineData("25.json", """{"mapping":[]}""")]
+    [InlineData("0000.json", """{"mapping":[]}""")]
+    public void InvalidDirectoryHistoryFailsBeforeAnyWriteOrSend(string filename, string content)
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        File.WriteAllText(Path.Combine(directory.Path, "years", filename), content);
+        var store = new MemoryStore();
+        var sender = new FakeSender();
+        var result = Run(store, sender, "notify", "--data-dir", directory.Path, "--year", "2025", "--send");
+        Assert.Equal(1, result.Code);
+        Assert.Equal(0, store.Saves);
+        Assert.Null(store.State.Configuration);
+        Assert.Empty(store.State.Assignments);
+        Assert.Equal(0, sender.Prepares);
+        Assert.Equal(0, sender.Calls);
+        Assert.DoesNotContain("synthetic-password", result.Error);
+        Assert.DoesNotContain(directory.Path, result.Error);
+    }
+
+    [Fact]
+    public void DirectoryHistoryCannotChangeSavedMappingOrResetNotificationStatus()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var store = Configured();
+        var annual = Annual(2025, 1);
+        annual.NotificationStatus = "sent";
+        store.State.Assignments.Add(annual);
+        var sender = new FakeSender();
+        Assert.Equal(1, Run(store, sender, "notify", "--data-dir", directory.Path,
+            "--year", "2025", "--send").Code);
+        Assert.Equal("sent", annual.NotificationStatus);
+        Assert.Equal(0, sender.Prepares);
+        File.WriteAllText(Path.Combine(directory.Path, "years", "2025.json"),
+            System.Text.Json.JsonSerializer.Serialize(new { mapping = Annual(2025, 2).Mapping }));
+        var result = Run(store, "generate", "--data-dir", directory.Path, "--year", "2026");
+        Assert.Equal(1, result.Code);
+        Assert.Contains("conflicts", result.Error);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal("sent", annual.NotificationStatus);
+        Assert.Equal(annual.RunId, store.State.Assignments.Single(a => a.Year == 2025).RunId);
+    }
+
+    [Fact]
+    public void DirectoryNotifyUsesDefaultConfigurationAndPersistsStatusBeforeFakeDelivery()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var store = new JsonStateStore(directory.Path);
+        var sender = new FakeSender
+        {
+            OnSend = _ => Assert.Equal("started",
+                store.Load().Assignments.Single(a => a.Year == 2025).NotificationStatus)
+        };
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        string[] args = ["notify", "--data-dir", directory.Path, "--year", "2025", "--send"];
+        Assert.Equal(0, CliApplication.Run(args, output, error, sender: sender));
+        Assert.Equal("sent", store.Load().Assignments.Single(a => a.Year == 2025).NotificationStatus);
+        Assert.Equal(1, sender.Calls);
+        Assert.Equal(1, CliApplication.Run(args, output, error, sender: sender));
+        Assert.Equal(1, sender.Calls);
+    }
+
+    [Fact]
+    public void DirectoryNotifyReadsSmtpFromConfigAndInvalidSettingsLeaveStateUnwritten()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, CliApplication.Run(
+            ["notify", "--data-dir", directory.Path, "--year", "2025", "--send"], output, error));
+        Assert.Contains("preflight", error.ToString());
+        Assert.False(File.Exists(Path.Combine(directory.Path, "state.json")));
+        Assert.DoesNotContain("synthetic-password", error.ToString());
+    }
+
+    private static void WriteDirectoryData(string directory)
+    {
+        File.WriteAllText(Path.Combine(directory, "config.json"), """
+            {"names":[{"name":"A","email":"a@example.org"},{"name":"B","email":"b@example.org"},
+              {"name":"C","email":"c@example.org"},{"name":"D","email":"d@example.org"}],
+             "restrictions":[], "email":{"password":"synthetic-password"}}
+            """);
+        Directory.CreateDirectory(Path.Combine(directory, "years"));
+        foreach (int year in new[] { 2024, 2025 })
+            File.WriteAllText(Path.Combine(directory, "years", $"{year}.json"),
+                System.Text.Json.JsonSerializer.Serialize(new { mapping = Annual(year, year == 2024 ? 2 : 1).Mapping }));
+    }
+
+    [Theory]
+    [InlineData("""{"email":"synthetic-password","names":null}""")]
+    [InlineData("""{"email":{"password":"synthetic-password"}""")]
+    [InlineData("null")]
+    public void InvalidDirectoryConfigNeverFallsBackToSavedConfiguration(string content)
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        File.WriteAllText(Path.Combine(directory.Path, "config.json"), content);
+        var store = Configured();
+        var configuration = store.State.Configuration;
+        var result = Run(store, "generate", "--data-dir", directory.Path, "--year", "2026");
+        Assert.Equal(1, result.Code);
+        Assert.Same(configuration, store.State.Configuration);
+        Assert.Empty(store.State.Assignments);
+        Assert.Equal(0, store.Saves);
+        Assert.DoesNotContain("synthetic-password", result.Error);
+    }
+
+    [Fact]
+    public void DirectoryMissingCalendarHistoryStillRequiresExplicitOverride()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        File.Move(Path.Combine(directory.Path, "years", "2025.json"),
+            Path.Combine(directory.Path, "years", "2023.json"));
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, CliApplication.Run(
+            ["generate", "--data-dir", directory.Path, "--year", "2026"], output, error));
+        Assert.Contains("2025", error.ToString());
+        Assert.False(File.Exists(Path.Combine(directory.Path, "state.json")));
+        Assert.Equal(0, CliApplication.Run(
+            ["generate", "--data-dir", directory.Path, "--year", "2026", "--allow-missing-history"],
+            output, error));
+    }
+
+    [Fact]
+    public void DirectoryConfigEditsOverrideSavedParticipantsAndMissingConfigPreservesStateWorkflow()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var store = Configured();
+        store.State.Configuration.Names[0].Email = "old@example.org";
+        var result = Run(store, "generate", "--data-dir", directory.Path, "--year", "2026");
+        Assert.Equal(0, result.Code);
+        Assert.Equal("a@example.org", store.State.Configuration.Names[0].Email);
+        File.Delete(Path.Combine(directory.Path, "config.json"));
+        Assert.Equal(0, Run(store, "show", "--data-dir", directory.Path, "--year", "2026").Code);
+        Assert.Equal(1, store.Saves);
+    }
+
     private static MemoryStore Configured() => new()
     {
         State = new StateSnapshot

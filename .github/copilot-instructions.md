@@ -24,8 +24,13 @@
 
 - Commands: `help`, `init`, `import-config --file PATH`,
   `import --year YEAR --file PATH`, `generate`, `show --year YEAR`, `list`,
-  `path`, `notify --year YEAR --send --file PATH`. All accept global `--data-dir PATH`
+  `path`, `notify --year YEAR --send [--file PATH]`. All accept global `--data-dir PATH`
   before or after the command. Unknown/duplicate/incomplete arguments fail.
+- Explicit `--data-dir` loads `config.json` and `years\YYYY.json` for generate,
+  show, list and notify. Config contains participants, restrictions and SMTP;
+  state remains credential-free. Conflicting history must never replace saved
+  mappings or reset delivery status. Read-only commands/dry runs do not save.
+  Notify defaults to this config file; explicit `--file` overrides SMTP settings.
 - Default state is per-user appdata, with no absolute personal paths or
   automatic legacy migration. `init` creates a synthetic template only and
   refuses existing config; imported config may replace that template.
