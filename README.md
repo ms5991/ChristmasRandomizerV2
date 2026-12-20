@@ -61,16 +61,17 @@ christmas-randomizer import --year 2025 --file .\history-2025.json
 christmas-randomizer generate --year 2026 --exclude-years 2
 christmas-randomizer list
 christmas-randomizer show --year 2026
-christmas-randomizer notify --year 2026 --send
+christmas-randomizer notify --year 2026 --send --file .\participants.json
 ```
 
 `init` creates only a synthetic, safe configuration template in state and refuses
 an existing configuration. Replace the template with `import-config` before
 real use. Configuration imports preserve annual history, replace participant
-configuration, and ignore the legacy top-level SMTP `email` object entirely.
-Never place SMTP credentials in configuration or state.
+configuration, and do not copy the top-level SMTP `email` object into state.
+Provide the same configuration file to `notify --file` to load email settings
+only when explicitly sending.
 
-The legacy configuration shape is:
+The configuration file shape is (replace placeholders locally, not in source control):
 
 ```json
 {
@@ -79,7 +80,13 @@ The legacy configuration shape is:
     { "name": "Blair", "email": "blair@example.org" },
     { "name": "Casey", "email": "casey@example.org" }
   ],
-  "restrictions": []
+  "restrictions": [],
+  "email": {
+    "username": "sender@example.org",
+    "password": "YOUR_SMTP_PASSWORD",
+    "smtpServer": "smtp.gmail.com",
+    "port": 587
+  }
 }
 ```
 
@@ -118,19 +125,22 @@ saving a partial mapping.
 
 ### Explicit email only
 
-`notify --year YEAR --send` is the only SMTP entry point. Every saved giver and
+`notify --year YEAR --send --file PATH` is the only SMTP entry point. Every saved giver and
 gift recipient must still exist in the current configuration. It validates every
 giver's email and preflights SMTP settings before changing status or sending
 anything. Invalid settings leave `not-sent`, so they can be corrected safely.
-SMTP settings are resolved only during this explicit delivery from environment variables:
+SMTP settings are read only during this explicit delivery from the supplied
+JSON file's nested `email` object shown above; environment variables are not
+used. All four settings are required: `username` must be a valid sender email
+address (it is also the From address), `password` must be nonblank,
+`smtpServer` must be a hostname or IP address, and `port` must be an integer
+from 1 to 65535. Missing, malformed, unreadable or invalid settings fail before
+any status write or delivery. The email object is optional for participant
+import and generation, which never send email or persist SMTP credentials.
 
-- `CHRISTMAS_SMTP_HOST`
-- `CHRISTMAS_SMTP_PORT` (default `587`)
-- `CHRISTMAS_SMTP_USERNAME`
-- `CHRISTMAS_SMTP_PASSWORD`
-- `CHRISTMAS_SMTP_FROM` (optional; defaults to username)
-
-Provide these securely outside source control. SMTP uses TLS; subjects include
+The supplied file contains a plaintext password: restrict access to it and
+keep it outside source control and shared backups. For Gmail, use an app
+password if required by your account. SMTP uses TLS; subjects include
 the saved year and run ID. No command prints SMTP credentials or raw diagnostic
 contents. The initialized `.invalid` addresses cannot be notified.
 

@@ -13,6 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="ChristmasRandomizerV2.Tool.Tests" />
     <ProjectReference Include="..\ChristmasRandomizerV2.Core\ChristmasRandomizerV2.Core.csproj" />
     <None Include="..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>

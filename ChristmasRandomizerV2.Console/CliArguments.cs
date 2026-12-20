@@ -45,7 +45,7 @@ internal sealed class CliArguments
             "import" => ["--year", "--file"],
             "generate" => ["--year", "--exclude-years", "--allow-missing-history", "--dry-run"],
             "show" => ["--year"],
-            "notify" => ["--year", "--send"],
+            "notify" => ["--year", "--send", "--file"],
             _ => throw new CliException("Unknown command. Run help.")
         };
         if (result.options.Keys.Any(k => k != "--data-dir" && !allowed.Contains(k)))

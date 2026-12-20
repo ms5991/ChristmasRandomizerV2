@@ -30,12 +30,13 @@ public static class CliApplication
                       show --year YEAR
                       list
                       path
-                      notify --year YEAR --send
+                      notify --year YEAR --send --file PATH
                     --data-dir is accepted before or after any command.
                     Generate defaults to the current local year and excludes Y-1.
                     First run: import history or explicitly use --allow-missing-history.
                     Assignments are printed only by show or generate --dry-run.
                     Email is never automatic. Existing years cannot be overwritten.
+                    Notify reads SMTP settings from the file's nested email object.
                     """);
                 return 0;
             }
@@ -96,7 +97,9 @@ public static class CliApplication
                 case "notify":
                     if (!options.Has("--send"))
                         throw new CliException("Email requires explicit --send.");
-                    Notify(Find(state, options.Year()), state, store, sender ?? new SmtpNotificationSender(), output);
+                    string notificationFile = options.Required("--file");
+                    Notify(Find(state, options.Year()), state, store,
+                        sender ?? new SmtpNotificationSender(notificationFile), output);
                     break;
             }
             return 0;
