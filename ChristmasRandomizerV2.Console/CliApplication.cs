@@ -49,7 +49,7 @@ public static class CliApplication
                 return 0;
             }
             store ??= new JsonStateStore(directory);
-            StateSnapshot state = store.Load();
+            StateSnapshot state = LoadState(store);
             if (options.DataDirectory != null &&
                 options.Command is "generate" or "show" or "list" or "notify")
                 LoadDirectory(directory, state);
@@ -66,27 +66,27 @@ public static class CliApplication
                             new Participant { Name = "Casey", Email = "casey@example.invalid" }
                         ]
                     };
-                    store.Save(state);
+                    SaveState(store, state);
                     output.WriteLine("Synthetic template initialized. Replace it with import-config before use.");
                     break;
                 case "import-config":
-                    state.Configuration = ReadImport<StateConfiguration>(options.Required("--file"));
-                    ValidateConfiguration(state.Configuration);
-                    store.Save(state);
+                    state.Configuration = ReadImport<StateConfiguration>(options.Required("--file"),
+                        config => ValidateConfiguration(config));
+                    SaveState(store, state);
                     output.WriteLine("Credential-free participant configuration imported.");
                     break;
                 case "import":
                     int importYear = options.Year();
                     RefuseExisting(state, importYear);
-                    var legacy = ReadImport<LegacyMapping>(options.Required("--file"));
-                    ValidateMapping(legacy.Mapping);
+                    var legacy = ReadImport<LegacyMapping>(options.Required("--file"),
+                        history => ValidateMapping(history.Mapping));
                     state.Assignments.Add(new AnnualAssignment
                     {
                         Year = importYear,
                         RunId = Guid.NewGuid(),
                         Mapping = legacy.Mapping
                     });
-                    store.Save(state);
+                    SaveState(store, state);
                     output.WriteLine($"Imported history for {importYear}; no notifications sent.");
                     break;
                 case "generate":
@@ -127,10 +127,9 @@ public static class CliApplication
     private static void LoadDirectory(string directory, StateSnapshot state)
     {
         string configurationPath = Path.Combine(directory, "config.json");
-        StateConfiguration configuration = ReadImport<StateConfiguration>(configurationPath, allowMissing: true);
-        if (configuration != null)
-            ValidateConfiguration(configuration);
-        else
+        StateConfiguration configuration = ReadImport<StateConfiguration>(configurationPath,
+            config => ValidateConfiguration(config), allowMissing: true);
+        if (configuration == null)
             configuration = state.Configuration;
         string yearsPath = Path.Combine(directory, "years");
         var imported = new List<AnnualAssignment>();
@@ -138,14 +137,18 @@ public static class CliApplication
         string[] files;
         try { files = Directory.GetFiles(yearsPath, "*.json"); }
         catch (DirectoryNotFoundException) { files = []; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CliException(FileDiagnostics.Format(yearsPath, FileDiagnostics.Describe(ex)));
+        }
         foreach (string file in files.OrderBy(p => p, StringComparer.Ordinal))
         {
             string text = Path.GetFileNameWithoutExtension(file);
             if (text.Length != 4 || text.Any(c => c < '0' || c > '9') ||
                 !int.TryParse(text, out int year) || year < 1 || !years.Add(year))
-                throw new CliException("History filenames must be unique years in YYYY.json format (0001 through 9999).");
-            var history = ReadImport<LegacyMapping>(file);
-            ValidateMapping(history.Mapping);
+                throw new CliException(FileDiagnostics.Format(file,
+                    "History filenames must be unique years in YYYY.json format (0001 through 9999)."));
+            var history = ReadImport<LegacyMapping>(file, history => ValidateMapping(history.Mapping));
             var saved = state.Assignments.SingleOrDefault(a => a.Year == year);
             if (saved != null)
             {
@@ -154,7 +157,8 @@ public static class CliApplication
                 if (pairs.Count != history.Mapping.Count || history.Mapping.Any(p =>
                     !pairs.TryGetValue(p.Person, out string recipient) ||
                     !string.Equals(recipient, p.Has, StringComparison.OrdinalIgnoreCase)))
-                    throw new CliException($"History for {year} conflicts with saved assignments; overwrites are refused.");
+                    throw new CliException(FileDiagnostics.Format(file,
+                        $"History for {year} conflicts with saved assignments; overwrites are refused."));
                 continue;
             }
             imported.Add(new AnnualAssignment
@@ -168,34 +172,85 @@ public static class CliApplication
         state.Assignments.AddRange(imported);
     }
 
-    private static T ReadImport<T>(string path, bool allowMissing = false) where T : class
+    private static T ReadImport<T>(string path, Action<T> validate, bool allowMissing = false) where T : class
     {
         try
         {
-            return JsonSerializer.Deserialize<T>(File.ReadAllText(path), ImportOptions)
-                ?? throw new CliException("Invalid import format.");
+            var imported = JsonSerializer.Deserialize<T>(File.ReadAllText(path), ImportOptions)
+                ?? throw new CliException("Expected a JSON object, not null.");
+            validate(imported);
+            return imported;
         }
         catch (FileNotFoundException) when (allowMissing) { return null; }
         catch (DirectoryNotFoundException) when (allowMissing) { return null; }
-        catch (CliException) { throw; }
-        catch (Exception) { throw new CliException("Unable to read import; check the file and expected JSON format."); }
+        catch (CliException ex) { throw new CliException(FileDiagnostics.Format(path, ex.Message)); }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
+        {
+            throw new CliException(FileDiagnostics.Format(path, FileDiagnostics.Describe(ex)));
+        }
+    }
+
+    private static StateSnapshot LoadState(IStateStore store)
+    {
+        try { return store.Load(); }
+        catch (InvalidDataException ex) when (store is JsonStateStore)
+        {
+            throw new CliException(ex.Message);
+        }
+        catch (Exception ex) when (store is JsonStateStore jsonStore &&
+            (ex is IOException or UnauthorizedAccessException))
+        {
+            throw new CliException(FileDiagnostics.Format(
+                Path.Combine(jsonStore.DataDirectory, "state.json"), FileDiagnostics.Describe(ex)));
+        }
+    }
+
+    private static void SaveState(IStateStore store, StateSnapshot state)
+    {
+        try { store.Save(state); }
+        catch (InvalidDataException ex) when (store is JsonStateStore)
+        {
+            throw new CliException(ex.Message);
+        }
+        catch (InvalidOperationException) when (store is JsonStateStore jsonStore)
+        {
+            throw new CliException(FileDiagnostics.Format(
+                Path.Combine(jsonStore.DataDirectory, "state.json"),
+                "State changed since it was loaded; reload before saving."));
+        }
+        catch (Exception ex) when (store is JsonStateStore jsonStore &&
+            (ex is IOException or UnauthorizedAccessException))
+        {
+            throw new CliException(FileDiagnostics.Format(
+                Path.Combine(jsonStore.DataDirectory, "state.json"),
+                "Unable to save state; check directory permissions, state.lock, file locks and disk space. " +
+                FileDiagnostics.Describe(ex)));
+        }
     }
 
     private static Dictionary<string, Participant> ValidateConfiguration(StateConfiguration config)
     {
-        if (config?.Names == null || config.Names.Count < 2 || config.Restrictions == null)
-            throw new CliException("Configuration requires at least two participants and a restrictions list.");
+        if (config?.Names == null || config.Names.Count < 2)
+            throw new CliException("Configuration 'names' must be a list of at least two participants.");
+        if (config.Restrictions == null)
+            throw new CliException("Configuration 'restrictions' must be a list, not null.");
         var names = new Dictionary<string, Participant>(StringComparer.OrdinalIgnoreCase);
-        foreach (var participant in config.Names)
+        for (int i = 0; i < config.Names.Count; i++)
         {
-            if (participant == null || !ValidName(participant.Name) ||
-                !names.TryAdd(participant.Name, participant))
-                throw new CliException("Participant names must be nonempty and unique (case-insensitive).");
+            var participant = config.Names[i];
+            if (participant == null || !ValidName(participant.Name))
+                throw new CliException($"names[{i}].name must be nonempty, with no surrounding whitespace or control characters.");
+            if (!names.TryAdd(participant.Name, participant))
+                throw new CliException($"names[{i}].name duplicates an earlier participant (case-insensitive).");
         }
-        foreach (var pair in config.Restrictions)
+        for (int i = 0; i < config.Restrictions.Count; i++)
+        {
+            var pair = config.Restrictions[i];
             if (pair == null || !ValidName(pair.Person) || !ValidName(pair.CannotHave) ||
                 !names.ContainsKey(pair.Person) || !names.ContainsKey(pair.CannotHave))
-                throw new CliException("Restrictions must reference configured participants.");
+                throw new CliException($"restrictions[{i}].person and cannotHave must reference configured participants.");
+        }
         return names;
     }
 
@@ -208,12 +263,17 @@ public static class CliApplication
             throw new CliException("History must contain a complete mapping of at least two participants.");
         var givers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var recipients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var pair in mapping)
+        for (int i = 0; i < mapping.Count; i++)
         {
-            if (pair == null || !ValidName(pair.Person) || !ValidName(pair.Has) ||
-                string.Equals(pair.Person, pair.Has, StringComparison.OrdinalIgnoreCase) ||
-                !givers.Add(pair.Person) || !recipients.Add(pair.Has))
-                throw new CliException("History requires unique givers and recipients, with no self assignments.");
+            var pair = mapping[i];
+            if (pair == null || !ValidName(pair.Person) || !ValidName(pair.Has))
+                throw new CliException($"mapping[{i}].person and has must be nonempty, with no surrounding whitespace or control characters.");
+            if (string.Equals(pair.Person, pair.Has, StringComparison.OrdinalIgnoreCase))
+                throw new CliException($"mapping[{i}] contains a self assignment.");
+            if (!givers.Add(pair.Person))
+                throw new CliException($"mapping[{i}].person duplicates an earlier giver (case-insensitive).");
+            if (!recipients.Add(pair.Has))
+                throw new CliException($"mapping[{i}].has duplicates an earlier recipient (case-insensitive).");
         }
         if (!givers.SetEquals(recipients))
             throw new CliException("History must include each participant exactly once as giver and recipient.");
@@ -272,7 +332,7 @@ public static class CliApplication
             return;
         }
         state.Assignments.Add(annual);
-        store.Save(state);
+        SaveState(store, state);
         output.WriteLine($"Saved {year}: {annual.Mapping.Count} assignments; run {annual.RunId}. No email sent.");
     }
 
@@ -309,17 +369,27 @@ public static class CliApplication
                 participant.Name, participant.Email, pair.Has));
         }
         try { sender.Prepare(messages); }
+        catch (InvalidOperationException ex) when (sender is SmtpNotificationSender)
+        {
+            throw new CliException($"Notification preflight failed. Nothing sent; status remains not-sent. {ex.Message}");
+        }
         catch (Exception)
         {
             throw new CliException("Notification preflight failed. Nothing sent; status remains not-sent. Check SMTP configuration.");
         }
         annual.NotificationStatus = "started";
-        store.Save(state);
+        SaveState(store, state);
         try
         {
             sender.Send(messages);
             annual.NotificationStatus = "sent";
-            store.Save(state);
+            SaveState(store, state);
+        }
+        catch (CliException ex)
+        {
+            annual.NotificationStatus = "started";
+            throw new CliException("Notification delivery or final persistence failed. Status remains started; " +
+                $"manual resolution is required. SMTP cannot guarantee exactly-once delivery. {ex.Message}");
         }
         catch (Exception)
         {

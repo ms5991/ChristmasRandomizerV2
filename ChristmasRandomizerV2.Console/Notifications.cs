@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Mail;
 using System.Text.Json;
+using ChristmasRandomizerV2.Core.Persistence;
 
 namespace ChristmasRandomizerV2.ConsoleApp;
 
@@ -51,18 +52,29 @@ public sealed class SmtpNotificationSender : INotificationSender
                 new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
             email = configuration?.Email;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
         {
-            throw new InvalidOperationException("Unable to read SMTP configuration; check the file and expected JSON format.");
+            throw new InvalidOperationException(FileDiagnostics.Format(configurationFile, FileDiagnostics.Describe(ex)));
         }
-        if (email == null || string.IsNullOrWhiteSpace(email.SmtpServer) ||
-            Uri.CheckHostName(email.SmtpServer) == UriHostNameType.Unknown ||
-            !IsValidAddress(email.Username) || string.IsNullOrWhiteSpace(email.Password) ||
-            email.Port < 1 || email.Port > 65535 ||
-            notifications.Any(n => !IsValidAddress(n.Email)))
-            throw new InvalidOperationException("SMTP configuration is invalid.");
+        if (email == null)
+            throw InvalidSettings("'email' must be an object containing username, password, smtpServer and port.");
+        if (string.IsNullOrWhiteSpace(email.SmtpServer) ||
+            Uri.CheckHostName(email.SmtpServer) == UriHostNameType.Unknown)
+            throw InvalidSettings("'email.smtpServer' must be a hostname or IP address.");
+        if (!IsValidAddress(email.Username))
+            throw InvalidSettings("'email.username' must be a valid sender email address.");
+        if (string.IsNullOrWhiteSpace(email.Password))
+            throw InvalidSettings("'email.password' must be nonblank.");
+        if (email.Port < 1 || email.Port > 65535)
+            throw InvalidSettings("'email.port' must be an integer from 1 to 65535.");
+        if (notifications.Any(n => !IsValidAddress(n.Email)))
+            throw new InvalidOperationException("Notification recipient addresses must be valid.");
         settings = new Settings(email.SmtpServer, email.Port, email.Username, email.Password);
     }
+
+    private InvalidOperationException InvalidSettings(string problem) =>
+        new(FileDiagnostics.Format(configurationFile, problem));
 
     public void Send(IReadOnlyList<AssignmentNotification> notifications)
     {

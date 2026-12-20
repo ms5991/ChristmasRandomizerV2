@@ -209,7 +209,124 @@ public sealed class CliApplicationTests
         var result = Run(store, "import-config", "--file", file.Path);
         Assert.Equal(1, result.Code);
         Assert.Equal(0, store.Saves);
+        Assert.Contains(file.Path, result.Error);
         Assert.DoesNotContain("synthetic-secret", result.Error);
+    }
+
+    [Theory]
+    [InlineData("""{"names":[{"name":"PrivateRecipient"},{"name":"privaterecipient"}],"restrictions":[]}""",
+        "names[1].name duplicates")]
+    [InlineData("""{"names":[{"name":"PrivateRecipient"},{"name":"Other"}],"restrictions":[{"person":"PrivateRecipient","cannotHave":"Missing"}]}""",
+        "restrictions[0]")]
+    public void ConfigValidationIdentifiesFileAndEntryWithoutDisclosingValues(string json, string problem)
+    {
+        using var directory = new SyntheticDirectory();
+        string path = Path.Combine(directory.Path, "config.json");
+        File.WriteAllText(path, json);
+        var store = Configured();
+        var result = Run(store, "list", "--data-dir", directory.Path);
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains(path, result.Error);
+        Assert.Contains(problem, result.Error);
+        Assert.DoesNotContain("PrivateRecipient", result.Error);
+        Assert.DoesNotContain("Missing", result.Error);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Fact]
+    public void JsonErrorsIncludeOneBasedLocationWithoutRawJsonOrPropertyPaths()
+    {
+        using var file = new SyntheticFile("{\n\"names\": \"synthetic-secret\"\n}");
+        var result = Run(Configured(), "import-config", "--file", file.Path);
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains(file.Path, result.Error);
+        Assert.Contains("incorrect JSON value type", result.Error);
+        Assert.Contains("Line 2, byte", result.Error);
+        Assert.Contains("(1-based)", result.Error);
+        Assert.DoesNotContain("synthetic-secret", result.Error);
+    }
+
+    [Theory]
+    [InlineData("""{"mapping":[{"person":"PrivateRecipient","has":"PrivateRecipient"},{"person":"Other","has":"PrivateRecipient"}]}""",
+        "mapping[0] contains a self assignment")]
+    [InlineData("""{"mapping":[{"person":"PrivateRecipient","has":"Other"},{"person":"privaterecipient","has":"Third"}]}""",
+        "mapping[1].person duplicates")]
+    [InlineData("""{"mapping":[{"person":"PrivateRecipient","has":"Other"},{"person":"Third","has":"Other"}]}""",
+        "mapping[1].has duplicates")]
+    public void HistoryValidationIdentifiesFileAndProblemWithoutAssignments(string json, string problem)
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        string path = Path.Combine(directory.Path, "years", "2025.json");
+        File.WriteAllText(path, json);
+        var store = Configured();
+        var result = Run(store, "list", "--data-dir", directory.Path);
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains(path, result.Error);
+        Assert.Contains(problem, result.Error);
+        Assert.DoesNotContain("PrivateRecipient", result.Error);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Theory]
+    [InlineData("{\n\"synthetic-secret\":", "Line 2, byte")]
+    [InlineData("""{"assignments":[{"year":2025,"notificationStatus":"synthetic-secret"}]}""",
+        "assignments[0].notificationStatus")]
+    public void StateErrorsReachCliWithFileAndSafeReason(string json, string problem)
+    {
+        using var directory = new SyntheticDirectory();
+        string path = Path.Combine(directory.Path, "state.json");
+        File.WriteAllText(path, json);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+
+        Assert.Equal(1, CliApplication.Run(["list", "--data-dir", directory.Path], output, error));
+        Assert.Contains(path, error.ToString());
+        Assert.Contains(problem, error.ToString());
+        Assert.DoesNotContain("synthetic-secret", error.ToString());
+        Assert.Equal(json, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void LockedImportReportsFileAccessProblemWithoutSaving()
+    {
+        using var file = new SyntheticFile("{}");
+        using var held = new FileStream(file.Path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var store = Configured();
+        var result = Run(store, "import-config", "--file", file.Path);
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains(file.Path, result.Error);
+        Assert.Contains("Unable to access the file", result.Error);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Theory]
+    [InlineData("""{"email":{}}""", "email.smtpServer")]
+    [InlineData("""{"email":{"smtpServer":"smtp.example.org","username":"synthetic-secret"}}""", "email.username")]
+    [InlineData("""{"email":{"smtpServer":"smtp.example.org","username":"sender@example.org"}}""", "email.password")]
+    [InlineData("""{"email":{"smtpServer":"smtp.example.org","username":"sender@example.org","password":"synthetic-secret","port":65536}}""",
+        "email.port")]
+    public void SmtpPreflightIdentifiesFileAndInvalidFieldWithoutSettings(string json, string problem)
+    {
+        using var file = new SyntheticFile(json);
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2026, 1));
+        var sender = new SmtpNotificationSender(file.Path, (_, _) =>
+            throw new InvalidOperationException("Delivery must not be attempted."));
+        var result = Run(store, sender, "notify", "--year", "2026", "--send", "--file", file.Path);
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains(file.Path, result.Error);
+        Assert.Contains(problem, result.Error);
+        Assert.Contains("preflight", result.Error);
+        Assert.DoesNotContain("synthetic-secret", result.Error);
+        Assert.DoesNotContain("sender@example.org", result.Error);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal("not-sent", store.State.Assignments.Single().NotificationStatus);
     }
 
     [Fact]
@@ -235,7 +352,9 @@ public sealed class CliApplicationTests
     {
         using var file = new SyntheticFile(json);
         var store = Configured();
-        Assert.Equal(1, Run(store, "import", "--year", "2025", "--file", file.Path).Code);
+        var result = Run(store, "import", "--year", "2025", "--file", file.Path);
+        Assert.Equal(1, result.Code);
+        Assert.Contains(file.Path, result.Error);
         Assert.Empty(store.State.Assignments);
         Assert.Equal(0, store.Saves);
     }
@@ -497,7 +616,7 @@ public sealed class CliApplicationTests
         Assert.Equal("not-sent", Assert.Single(store.State.Assignments).NotificationStatus);
         Assert.DoesNotContain("synthetic-password", output.ToString() + error);
         Assert.DoesNotContain("sender@example", error.ToString());
-        Assert.DoesNotContain(file.Path, error.ToString());
+        Assert.Contains(file.Path, error.ToString());
     }
 
     [Fact]
@@ -514,7 +633,8 @@ public sealed class CliApplicationTests
         Assert.Contains("preflight", error.ToString());
         Assert.Equal(0, store.Saves);
         Assert.Equal("not-sent", Assert.Single(store.State.Assignments).NotificationStatus);
-        Assert.DoesNotContain(directory.Path, error.ToString());
+        Assert.Contains(Path.Combine(directory.Path, "missing.json"), error.ToString());
+        Assert.Contains("File not found", error.ToString());
     }
 
     [Fact]
@@ -601,7 +721,7 @@ public sealed class CliApplicationTests
         Assert.Equal(0, sender.Prepares);
         Assert.Equal(0, sender.Calls);
         Assert.DoesNotContain("synthetic-password", result.Error);
-        Assert.DoesNotContain(directory.Path, result.Error);
+        Assert.Contains(Path.Combine(directory.Path, "years", filename), result.Error);
     }
 
     [Fact]
