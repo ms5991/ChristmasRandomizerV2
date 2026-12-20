@@ -136,6 +136,9 @@ public sealed class CliApplicationTests
     [InlineData("generate", "--unknown")]
     [InlineData("show")]
     [InlineData("notify", "--year", "2026")]
+    [InlineData("notify", "--year", "2026", "--send")]
+    [InlineData("notify", "--year", "2026", "--send", "--file")]
+    [InlineData("notify", "--year", "2026", "--send", "--file", "synthetic.json", "--file", "other.json")]
     [InlineData("list", "--dry-run")]
     [InlineData("init", "extra")]
     [InlineData("unknown")]
@@ -175,7 +178,7 @@ public sealed class CliApplicationTests
     }
 
     [Fact]
-    public void LegacyConfigImportIgnoresEmailSettingsAndPreservesHistory()
+    public void ConfigImportKeepsEmailSettingsOutOfStateAndPreservesHistory()
     {
         using var file = new SyntheticFile("""
             {"names":[{"name":"A","email":"a@example.org"},{"name":"B","email":"b@example.org"}],
@@ -269,10 +272,10 @@ public sealed class CliApplicationTests
                 });
             }
         };
-        Assert.Equal(0, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(0, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
         Assert.Equal(new[] { "started", "sent" }, store.SavedStatuses);
         Assert.Equal(1, sender.Calls);
-        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
         Assert.Equal(1, sender.Calls);
     }
 
@@ -283,12 +286,12 @@ public sealed class CliApplicationTests
         var annual = Annual(2026, 1);
         store.State.Assignments.Add(annual);
         var sender = new FakeSender { OnSend = _ => throw new Exception("synthetic-password") };
-        var result = Run(store, sender, "notify", "--year", "2026", "--send");
+        var result = Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json");
         Assert.Equal(1, result.Code);
         Assert.Contains("manual resolution", result.Error);
         Assert.DoesNotContain("synthetic-password", result.Error);
         Assert.Equal("started", annual.NotificationStatus);
-        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
         Assert.Equal(1, sender.Calls);
         Assert.Equal(new[] { "started" }, store.SavedStatuses);
     }
@@ -300,7 +303,7 @@ public sealed class CliApplicationTests
         store.State.Configuration.Names.Last().Email = "not-an-address";
         store.State.Assignments.Add(Annual(2026, 1));
         var sender = new FakeSender();
-        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
         Assert.Equal(0, sender.Calls);
         Assert.Equal(0, store.Saves);
         Assert.Equal("not-sent", store.State.Assignments.Single().NotificationStatus);
@@ -313,7 +316,7 @@ public sealed class CliApplicationTests
         store.State.Assignments.Add(Annual(2026, 1));
         store.FailOnSave = 1;
         var sender = new FakeSender();
-        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
         Assert.Equal(0, sender.Calls);
     }
 
@@ -323,7 +326,7 @@ public sealed class CliApplicationTests
         var store = Configured();
         store.State.Assignments.Add(Annual(2026, 1));
         var sender = new FakeSender { OnPrepare = _ => throw new Exception("synthetic-secret") };
-        var result = Run(store, sender, "notify", "--year", "2026", "--send");
+        var result = Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json");
         Assert.Equal(1, result.Code);
         Assert.Contains("preflight", result.Error);
         Assert.DoesNotContain("synthetic-secret", result.Error);
@@ -344,7 +347,7 @@ public sealed class CliApplicationTests
             Mapping = [Pair("A", "Departed"), Pair("Departed", "A")]
         });
         var sender = new FakeSender();
-        Assert.Equal(1, Run(store, sender, "notify", "--year", "2020", "--send").Code);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2020", "--send", "--file", "synthetic.json").Code);
         Assert.Equal(0, sender.Prepares);
         Assert.Equal(0, sender.Calls);
         Assert.Equal(0, store.Saves);
@@ -365,7 +368,7 @@ public sealed class CliApplicationTests
         };
         using var output = new StringWriter();
         using var error = new StringWriter();
-        Assert.Equal(0, CliApplication.Run(["notify", "--year", "2026", "--send"],
+        Assert.Equal(0, CliApplication.Run(["notify", "--year", "2026", "--send", "--file", "synthetic.json"],
             output, error, store, sender));
         Assert.Equal(1, sender.Calls);
         Assert.Equal("sent", new JsonStateStore(directory.Path).Load().Assignments.Single().NotificationStatus);
@@ -382,12 +385,12 @@ public sealed class CliApplicationTests
         var sender = new FakeSender { OnSend = _ => throw new IOException("synthetic-secret") };
         using var output = new StringWriter();
         using var error = new StringWriter();
-        Assert.Equal(1, CliApplication.Run(["notify", "--year", "2026", "--send"],
+        Assert.Equal(1, CliApplication.Run(["notify", "--year", "2026", "--send", "--file", "synthetic.json"],
             output, error, store, sender));
         var reopened = new JsonStateStore(directory.Path);
         Assert.Equal("started", reopened.Load().Assignments.Single().NotificationStatus);
         Assert.DoesNotContain("synthetic-secret", error.ToString());
-        Assert.Equal(1, CliApplication.Run(["notify", "--year", "2026", "--send"],
+        Assert.Equal(1, CliApplication.Run(["notify", "--year", "2026", "--send", "--file", "synthetic.json"],
             output, error, reopened, sender));
         Assert.Equal(1, sender.Calls);
         Assert.Equal(1, sender.Prepares);
@@ -400,11 +403,136 @@ public sealed class CliApplicationTests
         store.State.Assignments.Add(Annual(2026, 1));
         store.FailOnSave = 2;
         var sender = new FakeSender();
-        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
         Assert.Equal("started", store.State.Assignments.Single().NotificationStatus);
         Assert.Equal(new[] { "started" }, store.SavedStatuses);
-        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send").Code);
+        Assert.Equal(1, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
         Assert.Equal(1, sender.Calls);
+    }
+
+    [Theory]
+    [InlineData(587)]
+    [InlineData(2525)]
+    public void JsonEmailSettingsConfigureSmtpAndDeliveryWithoutPersistingSecrets(int port)
+    {
+        using var file = new SyntheticFile($$"""
+            {
+              "names": [
+                {"name":"A","email":"a@example.org"},
+                {"name":"B","email":"b@example.org"}
+              ],
+              "restrictions": [],
+              "email": {
+                "username":"synthetic-sender@example.org",
+                "password":"synthetic-password",
+                "smtpServer":"smtp.gmail.com",
+                "port":{{port}}
+              }
+            }
+            """);
+        var store = Configured();
+        var annual = new AnnualAssignment
+        {
+            Year = 2026, RunId = Guid.NewGuid(), Mapping = [Pair("A", "B"), Pair("B", "A")]
+        };
+        store.State.Assignments.Add(annual);
+        Assert.Equal(0, Run(store, "import-config", "--file", file.Path).Code);
+        int deliveries = 0;
+        var sender = new SmtpNotificationSender(file.Path, (client, message) =>
+        {
+            Assert.Equal("started", annual.NotificationStatus);
+            Assert.Equal("smtp.gmail.com", client.Host);
+            Assert.Equal(port, client.Port);
+            Assert.True(client.EnableSsl);
+            var credential = Assert.IsType<System.Net.NetworkCredential>(client.Credentials);
+            Assert.Equal("synthetic-sender@example.org", credential.UserName);
+            Assert.Equal("synthetic-password", credential.Password);
+            Assert.Equal(credential.UserName, message.From.Address);
+            Assert.Equal(annual.Mapping[deliveries].Person.ToLowerInvariant() + "@example.org",
+                Assert.Single(message.To).Address);
+            Assert.Contains(annual.RunId.ToString(), message.Subject);
+            Assert.Contains(annual.Mapping[deliveries].Has, message.Body);
+            deliveries++;
+        });
+        var result = Run(store, sender, "notify", "--year", "2026", "--send", "--file", file.Path);
+        Assert.Equal(0, result.Code);
+        Assert.Equal(2, deliveries);
+        Assert.Equal(new[] { "not-sent", "started", "sent" }, store.SavedStatuses);
+        string persisted = System.Text.Json.JsonSerializer.Serialize(store.State);
+        Assert.DoesNotContain("synthetic-password", persisted + result.Output + result.Error);
+        Assert.DoesNotContain("synthetic-sender", persisted + result.Output + result.Error);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("""{"email":null}""")]
+    [InlineData("""{"email":{}}""")]
+    [InlineData("""{"email":{"password":"synthetic-password","smtpServer":"smtp.gmail.com","port":587}}""")]
+    [InlineData("""{"email":{"username":"invalid","password":"synthetic-password","smtpServer":"smtp.gmail.com","port":587}}""")]
+    [InlineData("""{"email":{"username":"sender@example.invalid","password":"synthetic-password","smtpServer":"smtp.gmail.com","port":587}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","smtpServer":"smtp.gmail.com","port":587}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":" ","smtpServer":"smtp.gmail.com","port":587}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":"synthetic-password","port":587}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":"synthetic-password","smtpServer":"https://smtp.gmail.com","port":587}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":"synthetic-password","smtpServer":"smtp.gmail.com"}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":"synthetic-password","smtpServer":"smtp.gmail.com","port":0}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":"synthetic-password","smtpServer":"smtp.gmail.com","port":65536}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":"synthetic-password","smtpServer":"smtp.gmail.com","port":"587"}}""")]
+    [InlineData("""{"email":{"username":"sender@example.org","password":"synthetic-password","smtpServer":"smtp.gmail.com","port":587.5}}""")]
+    [InlineData("""{"email":"synthetic-password"}""")]
+    [InlineData("""{"email":{"password":"synthetic-password"}""")]
+    public void InvalidJsonEmailPreflightLeavesNotSentAndDisclosesNoSettings(string json)
+    {
+        using var file = new SyntheticFile(json);
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2026, 1));
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        int code = CliApplication.Run(["notify", "--year", "2026", "--send", "--file", file.Path],
+            output, error, store);
+        Assert.Equal(1, code);
+        Assert.Contains("preflight", error.ToString());
+        Assert.Equal(0, store.Saves);
+        Assert.Equal("not-sent", Assert.Single(store.State.Assignments).NotificationStatus);
+        Assert.DoesNotContain("synthetic-password", output.ToString() + error);
+        Assert.DoesNotContain("sender@example", error.ToString());
+        Assert.DoesNotContain(file.Path, error.ToString());
+    }
+
+    [Fact]
+    public void UnreadableEmailFileFailsBeforeStatusWrites()
+    {
+        using var directory = new SyntheticDirectory();
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2026, 1));
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, CliApplication.Run(
+            ["notify", "--year", "2026", "--send", "--file", Path.Combine(directory.Path, "missing.json")],
+            output, error, store));
+        Assert.Contains("preflight", error.ToString());
+        Assert.Equal(0, store.Saves);
+        Assert.Equal("not-sent", Assert.Single(store.State.Assignments).NotificationStatus);
+        Assert.DoesNotContain(directory.Path, error.ToString());
+    }
+
+    [Fact]
+    public void SmtpSettingsAreReadAtPreflightAndFailedReprepareCannotReuseCredentials()
+    {
+        using var file = new SyntheticFile("{}");
+        int deliveries = 0;
+        var sender = new SmtpNotificationSender(file.Path, (_, _) => deliveries++);
+        var messages = new[] { new AssignmentNotification(2026, Guid.NewGuid(), "A", "a@example.org", "B") };
+        File.WriteAllText(file.Path, """
+            {"EMAIL":{"USERNAME":"sender@example.org","PASSWORD":"synthetic-password",
+              "SMTPSERVER":"smtp.gmail.com","PORT":587}}
+            """);
+        sender.Prepare(messages);
+        File.WriteAllText(file.Path, "{}");
+        Assert.Throws<InvalidOperationException>(() => sender.Prepare(messages));
+        Assert.Throws<InvalidOperationException>(() => sender.Send(messages));
+        Assert.Equal(0, deliveries);
     }
 
     private static MemoryStore Configured() => new()
@@ -436,7 +564,7 @@ public sealed class CliApplicationTests
         Run(store, new FakeSender(), args);
 
     private static (int Code, string Output, string Error) Run(MemoryStore store,
-        FakeSender sender, params string[] args)
+        INotificationSender sender, params string[] args)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();

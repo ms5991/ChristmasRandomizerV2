@@ -17,14 +17,14 @@
   State uses camelCase, an optimistic revision and atomic replacement. Annual
   mappings have year, run ID and notification status.
 - Legacy Core loader/email APIs are not the CLI execution path. Configuration
-  imports accept legacy names/restrictions but ignore the top-level SMTP email
-  object, preserving only credential-free configuration and history.
+  imports accept legacy names/restrictions but do not persist the top-level SMTP
+  email object. Explicit notify reads that object from its supplied JSON file.
 
 ## Commands and safety
 
 - Commands: `help`, `init`, `import-config --file PATH`,
   `import --year YEAR --file PATH`, `generate`, `show --year YEAR`, `list`,
-  `path`, `notify --year YEAR --send`. All accept global `--data-dir PATH`
+  `path`, `notify --year YEAR --send --file PATH`. All accept global `--data-dir PATH`
   before or after the command. Unknown/duplicate/incomplete arguments fail.
 - Default state is per-user appdata, with no absolute personal paths or
   automatic legacy migration. `init` creates a synthetic template only and
@@ -41,7 +41,8 @@
   `Prepare` preflight before any status write, then persist
   `started`, invoke the injectable sender and persist `sent` only after
   success. Refuse `started`/`sent` retries; SMTP exactly-once is impossible.
-- Resolve SMTP environment settings only during explicit send. Never read
+- Resolve SMTP settings from the supplied JSON file only during explicit send;
+  never use SMTP environment variables or persist SMTP credentials. Never read
   credentials, external user files/settings or existing personal JSON during
   development; use synthetic fixtures only. Never print raw file/SMTP
   exception contents, state contents, credentials or recipient details in
