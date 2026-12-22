@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace ChristmasRandomizerV2.Core.Persistence
 {
     public sealed class StateSnapshot
     {
+        public const int LegacyEmailStatusCutoffYear = 2026;
         public int SchemaVersion { get; set; } = 1;
         public string Revision { get; set; }
+        public int EmailStatusBackfilledThroughYear { get; set; }
         public StateConfiguration Configuration { get; set; }
         public List<AnnualAssignment> Assignments { get; set; } = new();
     }
@@ -41,5 +44,7 @@ namespace ChristmasRandomizerV2.Core.Persistence
         public Guid RunId { get; set; }
         public List<AssignmentPair> Mapping { get; set; } = new();
         public string NotificationStatus { get; set; } = "not-sent";
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Guid? OverriddenByRunId { get; set; }
     }
 }

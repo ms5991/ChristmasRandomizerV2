@@ -15,7 +15,9 @@
   20. Preserve uniformity, required mappings and impossible-input behavior.
 - Core.Persistence owns schema-v1 DTOs, `IStateStore` and `JsonStateStore`.
   State uses camelCase, an optimistic revision and atomic replacement. Annual
-  mappings have year, run ID and notification status.
+  mappings have year, run ID and notification status. Replaced runs remain
+  in assignments with `overriddenByRunId`; exactly one current run per year.
+  Override links must resolve within the same year without cycles.
 - Legacy Core loader/email APIs are not the CLI execution path. Configuration
   imports accept legacy names/restrictions but do not persist the top-level SMTP
   email object. Explicit notify reads that object from its supplied JSON file.
@@ -38,14 +40,29 @@
   Y-1/Y-2, unioned with directional explicit restrictions, ignoring departed
   historical participants. Missing years require explicit
   `--allow-missing-history`.
-- Never overwrite a saved year, even with `--dry-run`. Dry-run prints
-  assignments but does not write or send. Normal generation and `list` expose
+- Unemailed (`not-sent`) runs may be regenerated normally. Replacing a `sent`
+  or `started` run requires `--force`, confirmed with `y` or `yes`. Retain
+  replaced mappings and delivery status with a link to the new run; new runs
+  start `not-sent`. Replace an existing `years\YYYY.json` too. Only current
+  runs participate in show/list/notify and calendar exclusions.
+- Dry runs are allowed for existing years regardless of delivery status and
+  never prompt, even with `--force`. They compute in memory and print
+  assignments but never write files or send email. Normal generation and `list` expose
   only metadata; assignment output requires `show` or `--dry-run`.
+- Backfill legacy state through 2026 inclusive to `sent` once, tracked by
+  `emailStatusBackfilledThroughYear`. Loading migrates only in memory; persist
+  on the next successful write, never a dry run/read-only command. Legacy
+  mapping-only year files through 2026 default to sent; explicit file run IDs
+  and status are preserved. Never relabel newly generated runs.
 - Email is never automatic. Require every saved giver and gift recipient to
   exist in current configuration. Validate all addresses and call the sender's
   `Prepare` preflight before any status write, then persist
   `started`, invoke the injectable sender and persist `sent` only after
   success. Refuse `started`/`sent` retries; SMTP exactly-once is impossible.
+  After durable sent status, atomically export `years\YYYY.json` with year,
+  run ID, mapping and status. An export failure must report that email was sent,
+  retain durable sent status and refuse resend. Serialize generation and
+  notification operations using the data directory's regeneration lock.
 - Resolve SMTP settings from the supplied JSON file only during explicit send;
   never use SMTP environment variables or persist SMTP credentials. Never read
   credentials, external user files/settings or existing personal JSON during

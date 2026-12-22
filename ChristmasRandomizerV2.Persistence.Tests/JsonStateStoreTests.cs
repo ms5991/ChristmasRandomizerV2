@@ -234,6 +234,88 @@ public sealed class JsonStateStoreTests : IDisposable
         AssertNoTemporaryFiles();
     }
 
+    [Fact]
+    public void OverrideChainRetainsOriginalMappingsAndDeliveryStatusesAcrossReloads()
+    {
+        StateSnapshot state = Sample();
+        var original = state.Assignments[0];
+        original.NotificationStatus = "sent";
+        var replacement = new AnnualAssignment
+        {
+            Year = original.Year,
+            RunId = Guid.NewGuid(),
+            Mapping = new() { new AssignmentPair { Person = "Alice", Has = "Casey" } }
+        };
+        original.OverriddenByRunId = replacement.RunId;
+        state.Assignments.Add(replacement);
+        Store.Save(state);
+
+        var loaded = Store.Load();
+        var archived = Assert.Single(loaded.Assignments, a => a.OverriddenByRunId.HasValue);
+        var current = Assert.Single(loaded.Assignments, a => !a.OverriddenByRunId.HasValue);
+        Assert.Equal(original.RunId, archived.RunId);
+        Assert.Equal(current.RunId, archived.OverriddenByRunId);
+        Assert.Equal("sent", archived.NotificationStatus);
+        Assert.Equal("Bob", archived.Mapping[0].Has);
+        Assert.Equal("not-sent", current.NotificationStatus);
+        Assert.Equal("Casey", current.Mapping[0].Has);
+        Assert.Contains("\"overriddenByRunId\"", File.ReadAllText(StatePath));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("self")]
+    [InlineData("cycle")]
+    [InlineData("different-year")]
+    [InlineData("duplicate-id")]
+    [InlineData("empty-link")]
+    public void InvalidOverrideLinksAreRejected(string problem)
+    {
+        var original = new AnnualAssignment { Year = 2026, RunId = Guid.NewGuid() };
+        var successor = new AnnualAssignment { Year = 2026, RunId = Guid.NewGuid() };
+        original.OverriddenByRunId = successor.RunId;
+        switch (problem)
+        {
+            case "missing": original.OverriddenByRunId = Guid.NewGuid(); break;
+            case "self": original.OverriddenByRunId = original.RunId; break;
+            case "cycle": successor.OverriddenByRunId = original.RunId; break;
+            case "different-year": successor.Year = 2027; break;
+            case "duplicate-id": successor.RunId = original.RunId; break;
+            case "empty-link": original.OverriddenByRunId = Guid.Empty; break;
+        }
+        var state = new StateSnapshot { Assignments = new() { original, successor } };
+        Assert.Throws<InvalidDataException>(() => Store.Save(state));
+        Assert.False(File.Exists(StatePath));
+        WriteSyntheticState(JsonSerializer.Serialize(state,
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+        Assert.Throws<InvalidDataException>(() => Store.Load());
+    }
+
+    [Fact]
+    public void LegacyEmailBackfillIsInMemoryOnReadAndPersistsOnceOnNextSave()
+    {
+        const string legacy = """
+            {"schemaVersion":1,"assignments":[
+              {"year":2025,"notificationStatus":"not-sent","mapping":[]},
+              {"year":2026,"notificationStatus":"started","mapping":[]},
+              {"year":2027,"notificationStatus":"not-sent","mapping":[]}
+            ]}
+            """;
+        WriteSyntheticState(legacy);
+
+        var loaded = Store.Load();
+
+        Assert.Equal(legacy, File.ReadAllText(StatePath));
+        Assert.Equal(new[] { "sent", "sent", "not-sent" },
+            loaded.Assignments.Select(a => a.NotificationStatus));
+        Assert.Equal(2026, loaded.EmailStatusBackfilledThroughYear);
+        Store.Save(loaded);
+        Assert.Equal(2026, Store.Load().EmailStatusBackfilledThroughYear);
+        loaded.Assignments.Single(a => a.Year == 2026).NotificationStatus = "not-sent";
+        Store.Save(loaded);
+        Assert.Equal("not-sent", Store.Load().Assignments.Single(a => a.Year == 2026).NotificationStatus);
+    }
+
     private static StateSnapshot WithAssignment(AnnualAssignment assignment) =>
         new() { Assignments = new() { assignment } };
 

@@ -42,15 +42,22 @@ namespace ChristmasRandomizerV2.Core.Persistence
                     StatePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 StateSnapshot state = JsonSerializer.Deserialize<StateSnapshot>(stream, JsonOptions);
                 Validate(state);
+                if (state.EmailStatusBackfilledThroughYear == 0)
+                {
+                    foreach (AnnualAssignment assignment in state.Assignments)
+                        if (assignment.Year <= StateSnapshot.LegacyEmailStatusCutoffYear)
+                            assignment.NotificationStatus = "sent";
+                    state.EmailStatusBackfilledThroughYear = StateSnapshot.LegacyEmailStatusCutoffYear;
+                }
                 return state;
             }
             catch (FileNotFoundException)
             {
-                return new StateSnapshot();
+                return EmptyState();
             }
             catch (DirectoryNotFoundException)
             {
-                return new StateSnapshot();
+                return EmptyState();
             }
             catch (JsonException exception)
             {
@@ -79,6 +86,7 @@ namespace ChristmasRandomizerV2.Core.Persistence
             StateSnapshot replacement = JsonSerializer.Deserialize<StateSnapshot>(
                 JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions), JsonOptions);
             replacement.Revision = Guid.NewGuid().ToString("D");
+            replacement.EmailStatusBackfilledThroughYear = StateSnapshot.LegacyEmailStatusCutoffYear;
             Validate(replacement);
             string temporaryPath = Path.Combine(DataDirectory, $".state.{Guid.NewGuid():N}.tmp");
             try
@@ -92,6 +100,7 @@ namespace ChristmasRandomizerV2.Core.Persistence
 
                 File.Move(temporaryPath, StatePath, overwrite: true);
                 state.Revision = replacement.Revision;
+                state.EmailStatusBackfilledThroughYear = replacement.EmailStatusBackfilledThroughYear;
             }
             finally
             {
@@ -101,6 +110,11 @@ namespace ChristmasRandomizerV2.Core.Persistence
         }
 
         private string StatePath => Path.Combine(DataDirectory, "state.json");
+
+        private static StateSnapshot EmptyState() => new()
+        {
+            EmailStatusBackfilledThroughYear = StateSnapshot.LegacyEmailStatusCutoffYear
+        };
 
         private void Validate(StateSnapshot state)
         {
@@ -117,6 +131,9 @@ namespace ChristmasRandomizerV2.Core.Persistence
                 throw new InvalidDataException("The state snapshot must not be null.");
             if (state.SchemaVersion != 1)
                 throw new InvalidDataException($"Unsupported state schema version: {state.SchemaVersion}.");
+            if (state.EmailStatusBackfilledThroughYear != 0 &&
+                state.EmailStatusBackfilledThroughYear != StateSnapshot.LegacyEmailStatusCutoffYear)
+                throw new InvalidDataException("Unsupported email-status backfill version.");
             if (state.Assignments == null)
                 throw new InvalidDataException("The assignments list must not be null.");
 
@@ -137,13 +154,17 @@ namespace ChristmasRandomizerV2.Core.Persistence
             }
 
             var years = new HashSet<int>();
+            var runs = new Dictionary<Guid, AnnualAssignment>();
             for (int i = 0; i < state.Assignments.Count; i++)
             {
                 AnnualAssignment assignment = state.Assignments[i];
                 if (assignment == null)
                     throw new InvalidDataException($"assignments[{i}] must not be null.");
-                if (assignment.Year < 1 || assignment.Year > 9999 || !years.Add(assignment.Year))
-                    throw new InvalidDataException($"assignments[{i}].year must be unique and between 1 and 9999.");
+                if (assignment.Year < 1 || assignment.Year > 9999 ||
+                    (!assignment.OverriddenByRunId.HasValue && !years.Add(assignment.Year)))
+                    throw new InvalidDataException($"assignments[{i}].year must be between 1 and 9999, with only one current run per year.");
+                if (assignment.RunId != Guid.Empty && !runs.TryAdd(assignment.RunId, assignment))
+                    throw new InvalidDataException($"assignments[{i}].runId must be unique.");
                 if (assignment.NotificationStatus != "not-sent" &&
                     assignment.NotificationStatus != "sent" &&
                     assignment.NotificationStatus != "started")
@@ -155,6 +176,19 @@ namespace ChristmasRandomizerV2.Core.Persistence
                     AssignmentPair pair = assignment.Mapping[j];
                     if (pair == null || pair.Person == null || pair.Has == null)
                         throw new InvalidDataException($"assignments[{i}].mapping[{j}] and its person and has fields must not be null.");
+                }
+            }
+            foreach (AnnualAssignment assignment in state.Assignments)
+            {
+                var visited = new HashSet<Guid> { assignment.RunId };
+                AnnualAssignment current = assignment;
+                while (current.OverriddenByRunId is Guid successorId)
+                {
+                    if (!runs.TryGetValue(successorId, out AnnualAssignment successor) ||
+                        successor.Year != assignment.Year || !visited.Add(successorId))
+                        throw new InvalidDataException(
+                            "Overridden runs must reference a subsequent run for the same year, without cycles.");
+                    current = successor;
                 }
             }
         }

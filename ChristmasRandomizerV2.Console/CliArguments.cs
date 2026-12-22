@@ -11,7 +11,7 @@ internal sealed class CliArguments
     public static CliArguments Parse(string[] args)
     {
         var result = new CliArguments();
-        var flags = new HashSet<string> { "--send", "--dry-run", "--allow-missing-history" };
+        var flags = new HashSet<string> { "--send", "--dry-run", "--allow-missing-history", "--force" };
         var values = new HashSet<string> { "--data-dir", "--year", "--exclude-years", "--file" };
         for (int i = 0; i < args.Length; i++)
         {
@@ -43,7 +43,7 @@ internal sealed class CliArguments
             "help" or "init" or "list" or "path" => [],
             "import-config" => ["--file"],
             "import" => ["--year", "--file"],
-            "generate" => ["--year", "--exclude-years", "--allow-missing-history", "--dry-run"],
+            "generate" => ["--year", "--exclude-years", "--allow-missing-history", "--dry-run", "--force"],
             "show" => ["--year"],
             "notify" => ["--year", "--send", "--file"],
             _ => throw new CliException("Unknown command. Run help.")

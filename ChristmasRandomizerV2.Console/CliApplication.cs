@@ -10,9 +10,15 @@ public static class CliApplication
     {
         PropertyNameCaseInsensitive = true
     };
+    private static readonly JsonSerializerOptions HistoryOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true
+    };
 
     public static int Run(string[] args, TextWriter output, TextWriter error,
-        IStateStore store = null, INotificationSender sender = null, Func<DateTime> clock = null)
+        IStateStore store = null, INotificationSender sender = null, Func<DateTime> clock = null,
+        TextReader input = null)
     {
         try
         {
@@ -26,7 +32,7 @@ public static class CliApplication
                       import-config --file PATH
                       import --year YEAR --file PATH
                       generate [--year YEAR] [--exclude-years 1|2]
-                               [--allow-missing-history] [--dry-run]
+                               [--allow-missing-history] [--dry-run] [--force]
                       show --year YEAR
                       list
                       path
@@ -37,18 +43,25 @@ public static class CliApplication
                     Generate defaults to the current local year and excludes Y-1.
                     First run: import history or explicitly use --allow-missing-history.
                     Assignments are printed only by show or generate --dry-run.
-                    Email is never automatic. Existing years cannot be overwritten.
+                    Email is never automatic. Unemailed runs can be regenerated.
+                    Sent/started runs require --force and confirmation to replace.
+                    Old runs retain notification status and link to their replacement.
+                    --dry-run always previews without confirmation, saving or email.
                     Notify reads SMTP settings from the file's nested email object.
                     """);
                 return 0;
             }
-            string directory = Path.GetFullPath(options.DataDirectory ?? JsonStateStore.GetDefaultDataDirectory());
+            string directory = Path.GetFullPath(options.DataDirectory ??
+                (store as JsonStateStore)?.DataDirectory ?? JsonStateStore.GetDefaultDataDirectory());
             if (options.Command == "path")
             {
                 output.WriteLine(directory);
                 return 0;
             }
             store ??= new JsonStateStore(directory);
+            using var operationLock = (store is JsonStateStore || options.DataDirectory != null) &&
+                ((options.Command == "generate" && !options.Has("--dry-run")) || options.Command == "notify")
+                ? LockDirectory(directory) : null;
             StateSnapshot state = LoadState(store);
             if (options.DataDirectory != null &&
                 options.Command is "generate" or "show" or "list" or "notify")
@@ -79,24 +92,20 @@ public static class CliApplication
                     int importYear = options.Year();
                     RefuseExisting(state, importYear);
                     var legacy = ReadImport<LegacyMapping>(options.Required("--file"),
-                        history => ValidateMapping(history.Mapping));
-                    state.Assignments.Add(new AnnualAssignment
-                    {
-                        Year = importYear,
-                        RunId = Guid.NewGuid(),
-                        Mapping = legacy.Mapping
-                    });
+                        history => ValidateHistory(history, importYear));
+                    state.Assignments.Add(legacy.ForYear(importYear));
                     SaveState(store, state);
                     output.WriteLine($"Imported history for {importYear}; no notifications sent.");
                     break;
                 case "generate":
-                    Generate(options, state, store, output, (clock ?? (() => DateTime.Now))().Year);
+                    Generate(options, state, store, output, input ?? System.Console.In,
+                        directory, (clock ?? (() => DateTime.Now))().Year);
                     break;
                 case "show":
                     Print(Find(state, options.Year()), output);
                     break;
                 case "list":
-                    foreach (var annual in state.Assignments.OrderBy(a => a.Year))
+                    foreach (var annual in state.Assignments.Where(a => !a.OverriddenByRunId.HasValue).OrderBy(a => a.Year))
                         output.WriteLine($"{annual.Year}: {annual.Mapping.Count} assignments; {annual.NotificationStatus}; run {annual.RunId}");
                     break;
                 case "notify":
@@ -107,7 +116,7 @@ public static class CliApplication
                             ? Path.Combine(directory, "config.json")
                             : options.Required("--file"));
                     Notify(Find(state, options.Year()), state, store,
-                        sender ?? new SmtpNotificationSender(notificationFile), output);
+                        sender ?? new SmtpNotificationSender(notificationFile), output, directory);
                     break;
             }
             return 0;
@@ -148,25 +157,23 @@ public static class CliApplication
                 !int.TryParse(text, out int year) || year < 1 || !years.Add(year))
                 throw new CliException(FileDiagnostics.Format(file,
                     "History filenames must be unique years in YYYY.json format (0001 through 9999)."));
-            var history = ReadImport<LegacyMapping>(file, history => ValidateMapping(history.Mapping));
-            var saved = state.Assignments.SingleOrDefault(a => a.Year == year);
+            var history = ReadImport<LegacyMapping>(file, history => ValidateHistory(history, year));
+            var saved = FindCurrent(state, year);
             if (saved != null)
             {
                 var pairs = saved.Mapping.ToDictionary(p => p.Person, p => p.Has,
                     StringComparer.OrdinalIgnoreCase);
-                if (pairs.Count != history.Mapping.Count || history.Mapping.Any(p =>
+                if ((history.RunId.HasValue && history.RunId != saved.RunId) ||
+                    (history.NotificationStatus == "sent" && saved.NotificationStatus != "sent") ||
+                    (history.NotificationStatus == "started" && saved.NotificationStatus == "not-sent") ||
+                    pairs.Count != history.Mapping.Count || history.Mapping.Any(p =>
                     !pairs.TryGetValue(p.Person, out string recipient) ||
                     !string.Equals(recipient, p.Has, StringComparison.OrdinalIgnoreCase)))
                     throw new CliException(FileDiagnostics.Format(file,
                         $"History for {year} conflicts with saved assignments; overwrites are refused."));
                 continue;
             }
-            imported.Add(new AnnualAssignment
-            {
-                Year = year,
-                RunId = Guid.NewGuid(),
-                Mapping = history.Mapping
-            });
+            imported.Add(history.ForYear(year));
         }
         state.Configuration = configuration;
         state.Assignments.AddRange(imported);
@@ -280,10 +287,14 @@ public static class CliApplication
     }
 
     private static void Generate(CliArguments options, StateSnapshot state, IStateStore store,
-        TextWriter output, int currentYear)
+        TextWriter output, TextReader input, string directory, int currentYear)
     {
         int year = options.Year(currentYear);
-        RefuseExisting(state, year);
+        var existing = FindCurrent(state, year);
+        bool dryRun = options.Has("--dry-run");
+        if (!dryRun && existing != null && existing.NotificationStatus != "not-sent" && !options.Has("--force"))
+            throw new CliException("Notifications for this year's current run were sent or started. " +
+                $"Use generate --year {year} --force to regenerate with confirmation, or --dry-run to preview without saving.");
         string exclusionText = options.Get("--exclude-years") ?? "1";
         if (exclusionText != "1" && exclusionText != "2")
             throw new CliException("--exclude-years must be 1 or 2.");
@@ -299,7 +310,7 @@ public static class CliApplication
             restrictions.Restrict(people[pair.Person], people[pair.CannotHave]);
         for (int offset = 1; offset <= exclusionCount; offset++)
         {
-            var history = state.Assignments.SingleOrDefault(a => a.Year == year - offset);
+            var history = FindCurrent(state, year - offset);
             if (history == null)
             {
                 if (!options.Has("--allow-missing-history"))
@@ -311,6 +322,17 @@ public static class CliApplication
                 if (people.TryGetValue(pair.Person, out Person giver) &&
                     people.TryGetValue(pair.Has, out Person recipient))
                     restrictions.Restrict(giver, recipient);
+        }
+        if (!dryRun && options.Has("--force"))
+        {
+            output.Write($"Regenerate {year} and replace any existing assignments and year file? " +
+                "The old run and its notification status will be retained. " +
+                "The new run starts as not-sent; previously sent email cannot be recalled. Are you sure? [y/N] ");
+            output.Flush();
+            string answer = input.ReadLine()?.Trim();
+            if (!string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(answer, "yes", StringComparison.OrdinalIgnoreCase))
+                throw new CliException("Regeneration cancelled. No assignments were replaced.");
         }
         Mapping result;
         try { result = new MappingManager(new Logger(false)).Generate(participants, restrictions); }
@@ -325,25 +347,104 @@ public static class CliApplication
             Mapping = result.Select(p => new AssignmentPair { Person = p.Key.Name, Has = p.Value.Name }).ToList()
         };
         ValidateMapping(annual.Mapping);
-        if (options.Has("--dry-run"))
+        if (dryRun)
         {
             output.WriteLine("Dry run: nothing saved; no email sent.");
             Print(annual, output);
             return;
         }
-        state.Assignments.Add(annual);
-        SaveState(store, state);
+        var replacement = new StateSnapshot
+        {
+            SchemaVersion = state.SchemaVersion,
+            Revision = state.Revision,
+            EmailStatusBackfilledThroughYear = state.EmailStatusBackfilledThroughYear,
+            Configuration = state.Configuration,
+            Assignments = state.Assignments.Select(a => a == existing ? new AnnualAssignment
+            {
+                Year = a.Year,
+                RunId = a.RunId,
+                Mapping = a.Mapping,
+                NotificationStatus = a.NotificationStatus,
+                OverriddenByRunId = annual.RunId
+            } : a).Append(annual).ToList()
+        };
+        string historyPath = existing != null && (options.DataDirectory != null || store is JsonStateStore)
+            ? Path.Combine(directory, "years", $"{year:D4}.json") : null;
+        if (historyPath != null && File.Exists(historyPath))
+            SaveReplacementWithHistory(store, replacement, annual, historyPath, directory);
+        else
+            SaveState(store, replacement);
         output.WriteLine($"Saved {year}: {annual.Mapping.Count} assignments; run {annual.RunId}. No email sent.");
+    }
+
+    private static void SaveReplacementWithHistory(IStateStore store, StateSnapshot state,
+        AnnualAssignment annual, string historyPath, string directory)
+    {
+        string temporaryPath = Path.Combine(directory, $".history.{Guid.NewGuid():N}.tmp");
+        string backupPath = Path.Combine(directory, $".history.{Guid.NewGuid():N}.bak");
+        try
+        {
+            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(annual, HistoryOptions));
+            File.Replace(temporaryPath, historyPath, backupPath);
+            try { SaveState(store, state); }
+            catch
+            {
+                try { File.Move(backupPath, historyPath, overwrite: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new CliException(FileDiagnostics.Format(historyPath,
+                        $"State save and history rollback failed. Stop and restore the original history from '{backupPath}' before retrying."));
+                }
+                throw;
+            }
+            try { File.Delete(backupPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new CliException(FileDiagnostics.Format(backupPath,
+                    "Assignments and history were replaced, but the original-history backup could not be removed. " +
+                    "No email sent. Remove the backup after verifying the replacement."));
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CliException(FileDiagnostics.Format(historyPath,
+                "Unable to complete history replacement; check directory permissions and file locks. " +
+                FileDiagnostics.Describe(ex)));
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+                File.Delete(temporaryPath);
+        }
+    }
+
+    private static FileStream LockDirectory(string directory)
+    {
+        string path = Path.Combine(directory, "regeneration.lock");
+        try
+        {
+            Directory.CreateDirectory(directory);
+            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CliException(FileDiagnostics.Format(path,
+                "Unable to lock generation and notification updates. " + FileDiagnostics.Describe(ex)));
+        }
     }
 
     private static void RefuseExisting(StateSnapshot state, int year)
     {
-        if (state.Assignments.Any(a => a.Year == year))
-            throw new CliException("This year already exists; rerolls and overwrites are refused, including dry runs.");
+        if (FindCurrent(state, year) != null)
+            throw new CliException("This year already exists; importing over a saved year is refused. " +
+                $"Use generate --year {year} --force to regenerate with confirmation.");
     }
 
+    private static AnnualAssignment FindCurrent(StateSnapshot state, int year) =>
+        state.Assignments.SingleOrDefault(a => a.Year == year && !a.OverriddenByRunId.HasValue);
+
     private static AnnualAssignment Find(StateSnapshot state, int year) =>
-        state.Assignments.SingleOrDefault(a => a.Year == year)
+        FindCurrent(state, year)
         ?? throw new CliException("No saved assignments for the requested year.");
 
     private static void Print(AnnualAssignment annual, TextWriter output)
@@ -353,7 +454,7 @@ public static class CliApplication
     }
 
     private static void Notify(AnnualAssignment annual, StateSnapshot state, IStateStore store,
-        INotificationSender sender, TextWriter output)
+        INotificationSender sender, TextWriter output, string directory)
     {
         if (annual.NotificationStatus != "not-sent")
             throw new CliException("Notifications are sent or started. Retry refused; manual resolution is required because SMTP cannot guarantee exactly-once delivery.");
@@ -396,11 +497,66 @@ public static class CliApplication
             annual.NotificationStatus = "started";
             throw new CliException("Notification delivery or final persistence failed. Status remains started; manual resolution is required. SMTP cannot guarantee exactly-once delivery.");
         }
+        SaveSentHistory(directory, annual);
         output.WriteLine($"Notifications sent for {annual.Year}; run {annual.RunId}.");
+    }
+
+    private static void SaveSentHistory(string directory, AnnualAssignment annual)
+    {
+        string yearsPath = Path.Combine(directory, "years");
+        string historyPath = Path.Combine(yearsPath, $"{annual.Year:D4}.json");
+        string temporaryPath = Path.Combine(yearsPath, $".{annual.Year:D4}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            try
+            {
+                Directory.CreateDirectory(yearsPath);
+                File.WriteAllText(temporaryPath, JsonSerializer.Serialize(annual, HistoryOptions));
+                File.Move(temporaryPath, historyPath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(temporaryPath))
+                    File.Delete(temporaryPath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CliException(FileDiagnostics.Format(historyPath,
+                "Email was sent and state records sent, but the standalone year file could not be saved. " +
+                "Do not resend; restore the year file from state. " + FileDiagnostics.Describe(ex)));
+        }
+    }
+
+    private static void ValidateHistory(LegacyMapping history, int year)
+    {
+        ValidateMapping(history.Mapping);
+        if (history.Year.HasValue && history.Year != year)
+            throw new CliException("History year must match the requested year or filename.");
+        if (history.RunId == Guid.Empty)
+            throw new CliException("History runId must not be empty.");
+        if (history.NotificationStatus != null &&
+            history.NotificationStatus is not ("not-sent" or "started" or "sent"))
+            throw new CliException("History notificationStatus must be not-sent, started or sent.");
+        if (history.OverriddenByRunId.HasValue)
+            throw new CliException("Standalone history must contain the current run, not an overridden run.");
     }
 
     private sealed class LegacyMapping
     {
+        public int? Year { get; set; }
+        public Guid? RunId { get; set; }
         public List<AssignmentPair> Mapping { get; set; }
+        public string NotificationStatus { get; set; }
+        public Guid? OverriddenByRunId { get; set; }
+
+        public AnnualAssignment ForYear(int year) => new()
+        {
+            Year = year,
+            RunId = RunId ?? Guid.NewGuid(),
+            Mapping = Mapping,
+            NotificationStatus = NotificationStatus ??
+                (year <= StateSnapshot.LegacyEmailStatusCutoffYear ? "sent" : "not-sent")
+        };
     }
 }
