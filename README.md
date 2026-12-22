@@ -73,6 +73,10 @@ the participant settings loaded from state; if absent, existing state settings
 remain usable. Missing history follows the calendar-year rules below.
 Malformed files and history that differs from an already saved year fail
 without writing or sending. Matching history never resets saved delivery status.
+File errors identify the affected path and a safe reason: JSON errors include
+1-based line and byte positions, and validation errors identify fields or
+zero-based list indexes where applicable. Diagnostics never echo participant
+details, credentials, raw JSON values or underlying file/SMTP exception messages.
 
 Generated assignments and notification status are stored atomically in
 `state.json` in the same directory; input files are never modified. Read-only

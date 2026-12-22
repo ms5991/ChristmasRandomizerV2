@@ -54,7 +54,8 @@ namespace ChristmasRandomizerV2.Core.Persistence
             }
             catch (JsonException exception)
             {
-                throw new InvalidDataException("The state file contains malformed JSON.", exception);
+                throw new InvalidDataException(
+                    FileDiagnostics.Format(StatePath, FileDiagnostics.Describe(exception)), exception);
             }
         }
 
@@ -101,7 +102,16 @@ namespace ChristmasRandomizerV2.Core.Persistence
 
         private string StatePath => Path.Combine(DataDirectory, "state.json");
 
-        private static void Validate(StateSnapshot state)
+        private void Validate(StateSnapshot state)
+        {
+            try { ValidateSnapshot(state); }
+            catch (InvalidDataException exception)
+            {
+                throw new InvalidDataException(FileDiagnostics.Format(StatePath, exception.Message), exception);
+            }
+        }
+
+        private static void ValidateSnapshot(StateSnapshot state)
         {
             if (state == null)
                 throw new InvalidDataException("The state snapshot must not be null.");
@@ -127,22 +137,24 @@ namespace ChristmasRandomizerV2.Core.Persistence
             }
 
             var years = new HashSet<int>();
-            foreach (AnnualAssignment assignment in state.Assignments)
+            for (int i = 0; i < state.Assignments.Count; i++)
             {
+                AnnualAssignment assignment = state.Assignments[i];
                 if (assignment == null)
-                    throw new InvalidDataException("Annual assignments must not be null.");
+                    throw new InvalidDataException($"assignments[{i}] must not be null.");
                 if (assignment.Year < 1 || assignment.Year > 9999 || !years.Add(assignment.Year))
-                    throw new InvalidDataException("Assignment years must be unique and between 1 and 9999.");
+                    throw new InvalidDataException($"assignments[{i}].year must be unique and between 1 and 9999.");
                 if (assignment.NotificationStatus != "not-sent" &&
                     assignment.NotificationStatus != "sent" &&
                     assignment.NotificationStatus != "started")
-                    throw new InvalidDataException("Invalid assignment notification status.");
+                    throw new InvalidDataException($"assignments[{i}].notificationStatus must be not-sent, started or sent.");
                 if (assignment.Mapping == null)
-                    throw new InvalidDataException("Assignment mappings must not be null.");
-                foreach (AssignmentPair pair in assignment.Mapping)
+                    throw new InvalidDataException($"assignments[{i}].mapping must not be null.");
+                for (int j = 0; j < assignment.Mapping.Count; j++)
                 {
+                    AssignmentPair pair = assignment.Mapping[j];
                     if (pair == null || pair.Person == null || pair.Has == null)
-                        throw new InvalidDataException("Assignment pairs and their names must not be null.");
+                        throw new InvalidDataException($"assignments[{i}].mapping[{j}] and its person and has fields must not be null.");
                 }
             }
         }
