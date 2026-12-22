@@ -337,7 +337,11 @@ public static class CliApplication
                 throw new CliException("Regeneration cancelled. No assignments were replaced.");
         }
         Mapping result;
-        try { result = new MappingManager(new Logger(false)).Generate(participants, restrictions); }
+        try
+        {
+            result = new MappingManager(new Logger(false)).Generate(participants, restrictions,
+                total => output.WriteLine($"Possible valid assignments: {total}"));
+        }
         catch (ArgumentException) { throw new CliException("Generation rejected the group or constraints. Exact uniform generation supports at most 20 residual participants."); }
         catch (InvalidOperationException) { throw new CliException("No valid assignment exists, or the group exceeds the exact uniform limit of 20 residual participants."); }
         if (result.NumMappings != participants.Count)
