@@ -80,17 +80,222 @@ public sealed class CliApplicationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ExistingYearCannotBeRerolledEvenAsDryRun(bool dryRun)
+    [InlineData("sent")]
+    [InlineData("started")]
+    public void EmailedOrPossiblyEmailedYearRequiresForce(string status)
     {
         var store = Configured();
-        store.State.Assignments.Add(Annual(2026, 1));
-        var args = new List<string> { "generate", "--year", "2026", "--allow-missing-history" };
-        if (dryRun) args.Add("--dry-run");
-        Assert.Equal(1, Run(store, args.ToArray()).Code);
+        var original = Annual(2026, 1);
+        original.NotificationStatus = status;
+        store.State.Assignments.Add(original);
+        var result = Run(store, "generate", "--year", "2026", "--allow-missing-history");
+        Assert.Equal(1, result.Code);
+        Assert.Contains("--force", result.Error);
+        Assert.Contains("--dry-run", result.Error);
         Assert.Equal(0, store.Saves);
-        Assert.Single(store.State.Assignments);
+        Assert.Same(original, Assert.Single(store.State.Assignments));
+    }
+
+    [Fact]
+    public void UnemailedRunsCanBeReplacedWithoutForceAndRetainTheFullOverrideChain()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2024, 2));
+        store.State.Assignments.Add(Annual(2025, 1));
+        var original = Annual(2026, 1);
+        store.State.Assignments.Add(original);
+
+        for (int i = 0; i < 2; i++)
+        {
+            var result = RunWithInput(store, null, new FakeSender(),
+                "generate", "--year", "2026", "--exclude-years", "2");
+            Assert.Equal(0, result.Code);
+            Assert.DoesNotContain("Are you sure?", result.Output);
+        }
+
+        var runs = store.State.Assignments.Where(a => a.Year == 2026).ToList();
+        Assert.Equal(3, runs.Count);
+        Assert.Equal(original.RunId, runs[0].RunId);
+        Assert.Equal(runs[1].RunId, runs[0].OverriddenByRunId);
+        Assert.Equal(runs[2].RunId, runs[1].OverriddenByRunId);
+        Assert.Null(runs[2].OverriddenByRunId);
+        Assert.All(runs, a => Assert.Equal("not-sent", a.NotificationStatus));
+        Assert.Equal(original.Mapping, runs[0].Mapping);
+        Assert.Equal(2, store.Saves);
+    }
+
+    [Theory]
+    [InlineData("y", "not-sent")]
+    [InlineData(" YES ", "sent")]
+    [InlineData("Y", "started")]
+    public void ConfirmedForceReplacesOnlyRequestedYearWithNewRunAndNoNotifications(string answer, string status)
+    {
+        var store = Configured();
+        var previous = Annual(2025, 1);
+        store.State.Assignments.Add(Annual(2024, 2));
+        store.State.Assignments.Add(previous);
+        var original = Annual(2026, 1);
+        original.NotificationStatus = status;
+        store.State.Assignments.Add(original);
+        var sender = new FakeSender();
+
+        var result = RunWithInput(store, answer, sender,
+            "generate", "--year", "2026", "--exclude-years", "2", "--force");
+
+        Assert.Equal(0, result.Code);
+        var replacement = Assert.Single(store.State.Assignments, a => a.Year == 2026 && !a.OverriddenByRunId.HasValue);
+        Assert.NotEqual(original.RunId, replacement.RunId);
+        Assert.Equal("not-sent", replacement.NotificationStatus);
+        Assert.Equal(Annual(2026, 3).Mapping.Select(p => (p.Person, p.Has)),
+            replacement.Mapping.OrderBy(p => p.Person).Select(p => (p.Person, p.Has)));
+        Assert.Same(previous, store.State.Assignments.Single(a => a.Year == 2025));
+        Assert.Equal(4, store.State.Assignments.Count);
+        var retained = Assert.Single(store.State.Assignments, a => a.RunId == original.RunId);
+        Assert.Equal(replacement.RunId, retained.OverriddenByRunId);
+        Assert.Equal(status, retained.NotificationStatus);
+        Assert.Equal(original.Mapping, retained.Mapping);
+        Assert.Null(original.OverriddenByRunId);
+        Assert.Equal(1, store.Saves);
+        Assert.Contains("Are you sure?", result.Output);
+        Assert.Contains("cannot be recalled", result.Output);
+        Assert.DoesNotContain(" -> ", result.Output);
+        Assert.Equal(0, sender.Prepares);
+        Assert.Equal(0, sender.Calls);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("n")]
+    [InlineData("no")]
+    [InlineData("sure")]
+    public void ForceRequiresExplicitAffirmativeConfirmation(string answer)
+    {
+        var store = Configured();
+        var original = Annual(2026, 1);
+        original.NotificationStatus = "sent";
+        store.State.Assignments.Add(original);
+        var result = RunWithInput(store, answer, new FakeSender(),
+            "generate", "--year", "2026", "--allow-missing-history", "--force");
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains("cancelled", result.Error);
+        Assert.Same(original, Assert.Single(store.State.Assignments));
+        Assert.Equal("sent", original.NotificationStatus);
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Theory]
+    [InlineData("not-sent", false)]
+    [InlineData("sent", false)]
+    [InlineData("started", false)]
+    [InlineData("not-sent", true)]
+    [InlineData("sent", true)]
+    [InlineData("started", true)]
+    public void DryRunAlwaysPreviewsWithoutConfirmationOrReplacingSavedAssignments(string status, bool force)
+    {
+        var store = Configured();
+        var original = Annual(2026, 1);
+        original.NotificationStatus = status;
+        store.State.Assignments.Add(original);
+        var sender = new FakeSender();
+        var args = new List<string>
+            { "generate", "--year", "2026", "--allow-missing-history", "--dry-run" };
+        if (force) args.Add("--force");
+        var result = RunWithInput(store, null, sender, args.ToArray());
+
+        Assert.Equal(0, result.Code);
+        Assert.DoesNotContain("Are you sure?", result.Output);
+        Assert.Contains(" -> ", result.Output);
+        Assert.Same(original, Assert.Single(store.State.Assignments));
+        Assert.Equal(status, original.NotificationStatus);
+        Assert.Null(original.OverriddenByRunId);
+        Assert.Equal(0, store.Saves);
+        Assert.Equal(0, sender.Prepares);
+        Assert.Equal(0, sender.Calls);
+    }
+
+    [Fact]
+    public void ShowListAndNotifyUseOnlyCurrentRunAndPreserveArchivedDeliveryStatus()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2024, 2));
+        store.State.Assignments.Add(Annual(2025, 1));
+        var original = Annual(2026, 1);
+        original.NotificationStatus = "sent";
+        store.State.Assignments.Add(original);
+        Assert.Equal(0, RunWithInput(store, "yes", new FakeSender(),
+            "generate", "--year", "2026", "--exclude-years", "2", "--force").Code);
+        var current = Assert.Single(store.State.Assignments, a => a.Year == 2026 && !a.OverriddenByRunId.HasValue);
+
+        var shown = Run(store, "show", "--year", "2026");
+        Assert.Equal(0, shown.Code);
+        Assert.Contains("A -> D", shown.Output);
+        Assert.DoesNotContain("A -> B", shown.Output);
+        var listed = Run(store, "list");
+        Assert.Equal(0, listed.Code);
+        Assert.Contains(current.RunId.ToString(), listed.Output);
+        Assert.DoesNotContain(original.RunId.ToString(), listed.Output);
+        var sender = new FakeSender
+        {
+            OnSend = messages => Assert.All(messages, m => Assert.Equal(current.RunId, m.RunId))
+        };
+        Assert.Equal(0, Run(store, sender, "notify", "--year", "2026", "--send", "--file", "synthetic.json").Code);
+        Assert.Equal(1, sender.Calls);
+        Assert.All(store.State.Assignments.Where(a => a.Year == 2026),
+            a => Assert.Equal("sent", a.NotificationStatus));
+        Assert.Equal(current.RunId, store.State.Assignments.Single(a => a.RunId == original.RunId).OverriddenByRunId);
+    }
+
+    [Fact]
+    public void CalendarExclusionsUseCurrentRunRatherThanOverriddenRuns()
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2024, 2));
+        store.State.Assignments.Add(Annual(2025, 1));
+        store.State.Assignments.Add(Annual(2026, 1));
+        Assert.Equal(0, Run(store, "generate", "--year", "2026", "--exclude-years", "2").Code);
+        store.State.Configuration.Restrictions.Add(new ExcludedPair { Person = "A", CannotHave = "C" });
+
+        var result = Run(store, "generate", "--year", "2027");
+
+        Assert.Equal(0, result.Code);
+        Assert.Contains(store.State.Assignments.Single(a => a.Year == 2027).Mapping,
+            p => p.Person == "A" && p.Has == "B");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ForceDoesNotBypassMissingHistoryOrImpossibleRestrictions(bool impossible)
+    {
+        var store = Configured();
+        var original = Annual(2026, 1);
+        store.State.Assignments.Add(original);
+        if (impossible)
+            store.State.Configuration.Restrictions = new[] { "B", "C", "D" }
+                .Select(n => new ExcludedPair { Person = "A", CannotHave = n }).ToList();
+        string[] args = impossible
+            ? ["generate", "--year", "2026", "--force", "--allow-missing-history"]
+            : ["generate", "--year", "2026", "--force"];
+        var result = RunWithInput(store, "yes", new FakeSender(), args);
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains(impossible ? "No valid assignment" : "Missing history", result.Error);
+        Assert.Same(original, Assert.Single(store.State.Assignments));
+        Assert.Equal(0, store.Saves);
+    }
+
+    [Fact]
+    public void ForceAlsoRequiresConfirmationForAnUnsavedYear()
+    {
+        var store = Configured();
+        var result = RunWithInput(store, null, new FakeSender(),
+            "generate", "--year", "2026", "--force", "--allow-missing-history");
+        Assert.Equal(1, result.Code);
+        Assert.Contains("Are you sure?", result.Output);
+        Assert.Empty(store.State.Assignments);
+        Assert.Equal(0, store.Saves);
     }
 
     [Fact]
@@ -134,6 +339,10 @@ public sealed class CliApplicationTests
     [InlineData("generate", "--year", "abc")]
     [InlineData("generate", "--exclude-years", "3")]
     [InlineData("generate", "--unknown")]
+    [InlineData("generate", "--force", "--force")]
+    [InlineData("show", "--year", "2026", "--force")]
+    [InlineData("import", "--year", "2026", "--file", "synthetic.json", "--force")]
+    [InlineData("notify", "--year", "2026", "--send", "--force")]
     [InlineData("show")]
     [InlineData("notify", "--year", "2026")]
     [InlineData("notify", "--year", "2026", "--send")]
@@ -335,7 +544,7 @@ public sealed class CliApplicationTests
         using var file = new SyntheticFile("""{"mapping":[{"person":"Departed","has":"Other"},{"person":"Other","has":"Departed"}]}""");
         var store = Configured();
         Assert.Equal(0, Run(store, "import", "--year", "2020", "--file", file.Path).Code);
-        Assert.Equal("not-sent", Assert.Single(store.State.Assignments).NotificationStatus);
+        Assert.Equal("sent", Assert.Single(store.State.Assignments).NotificationStatus);
         Assert.Equal(1, Run(store, "import", "--year", "2020", "--file", file.Path).Code);
         Assert.Equal(1, store.Saves);
     }
@@ -348,6 +557,10 @@ public sealed class CliApplicationTests
     [InlineData("""{"mapping":[]}""")]
     [InlineData("""{"mapping":null}""")]
     [InlineData("""{"mapping":[null,{"person":"B","has":"A"}]}""")]
+    [InlineData("""{"year":2024,"mapping":[{"person":"A","has":"B"},{"person":"B","has":"A"}]}""")]
+    [InlineData("""{"runId":"00000000-0000-0000-0000-000000000000","mapping":[{"person":"A","has":"B"},{"person":"B","has":"A"}]}""")]
+    [InlineData("""{"notificationStatus":"unknown","mapping":[{"person":"A","has":"B"},{"person":"B","has":"A"}]}""")]
+    [InlineData("""{"overriddenByRunId":"11111111-1111-1111-1111-111111111111","mapping":[{"person":"A","has":"B"},{"person":"B","has":"A"}]}""")]
     public void InvalidHistoryCannotBeImported(string json)
     {
         using var file = new SyntheticFile(json);
@@ -491,6 +704,22 @@ public sealed class CliApplicationTests
             output, error, store, sender));
         Assert.Equal(1, sender.Calls);
         Assert.Equal("sent", new JsonStateStore(directory.Path).Load().Assignments.Single().NotificationStatus);
+        string historyPath = Path.Combine(directory.Path, "years", "2026.json");
+        using var history = System.Text.Json.JsonDocument.Parse(File.ReadAllText(historyPath));
+        Assert.Equal(2026, history.RootElement.GetProperty("year").GetInt32());
+        Assert.Equal(initial.Assignments[0].RunId, history.RootElement.GetProperty("runId").GetGuid());
+        Assert.Equal("sent", history.RootElement.GetProperty("notificationStatus").GetString());
+        Assert.Equal(initial.Assignments[0].Mapping.Select(p => (p.Person, p.Has)),
+            history.RootElement.GetProperty("mapping").EnumerateArray()
+                .Select(p => (p.GetProperty("person").GetString(), p.GetProperty("has").GetString())));
+        Assert.Empty(Directory.GetFiles(Path.Combine(directory.Path, "years"), "*.tmp"));
+
+        var restored = new MemoryStore();
+        var listed = Run(restored, "list", "--data-dir", directory.Path);
+        Assert.Equal(0, listed.Code);
+        Assert.Contains("sent", listed.Output);
+        Assert.Contains(initial.Assignments[0].RunId.ToString(), listed.Output);
+        Assert.Equal("sent", Assert.Single(restored.State.Assignments).NotificationStatus);
     }
 
     [Fact]
@@ -513,6 +742,117 @@ public sealed class CliApplicationTests
             output, error, reopened, sender));
         Assert.Equal(1, sender.Calls);
         Assert.Equal(1, sender.Prepares);
+        Assert.False(File.Exists(Path.Combine(directory.Path, "years", "2026.json")));
+    }
+
+    [Fact]
+    public void FailedStandaloneExportLeavesSentDurableAndNeverResends()
+    {
+        using var directory = new SyntheticDirectory();
+        var store = new JsonStateStore(directory.Path);
+        var initial = Configured().State;
+        initial.Assignments.Add(Annual(2026, 1));
+        store.Save(initial);
+        File.WriteAllText(Path.Combine(directory.Path, "years"), "synthetic path obstruction");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var sender = new FakeSender();
+        string[] args = ["notify", "--year", "2026", "--send", "--file", "synthetic.json"];
+
+        Assert.Equal(1, CliApplication.Run(args, output, error, store, sender));
+        Assert.Contains("Do not resend", error.ToString());
+        Assert.Equal("sent", Assert.Single(store.Load().Assignments).NotificationStatus);
+        Assert.Equal(1, CliApplication.Run(args, output, error, store, sender));
+        Assert.Equal(1, sender.Calls);
+    }
+
+    [Fact]
+    public void NotificationThenRegenerationPreservesAuditAndYearFileWithoutExplicitDirectory()
+    {
+        using var directory = new SyntheticDirectory();
+        var store = new JsonStateStore(directory.Path);
+        var initial = Configured().State;
+        var original = Annual(2026, 1);
+        initial.Assignments.Add(original);
+        store.Save(initial);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, CliApplication.Run(
+            ["notify", "--year", "2026", "--send", "--file", "synthetic.json"],
+            output, error, store, new FakeSender()));
+        using var confirmation = new StringReader("yes");
+        Assert.Equal(0, CliApplication.Run(
+            ["generate", "--year", "2026", "--force", "--allow-missing-history"],
+            output, error, store, input: confirmation));
+        Assert.Equal(0, CliApplication.Run(
+            ["generate", "--year", "2026", "--allow-missing-history"], output, error, store));
+
+        var saved = store.Load();
+        Assert.Equal(3, saved.Assignments.Count);
+        var archived = Assert.Single(saved.Assignments, a => a.RunId == original.RunId);
+        Assert.Equal("sent", archived.NotificationStatus);
+        Assert.NotNull(archived.OverriddenByRunId);
+        var current = Assert.Single(saved.Assignments, a => !a.OverriddenByRunId.HasValue);
+        Assert.Equal("not-sent", current.NotificationStatus);
+        using var history = System.Text.Json.JsonDocument.Parse(
+            File.ReadAllText(Path.Combine(directory.Path, "years", "2026.json")));
+        Assert.Equal(current.RunId, history.RootElement.GetProperty("runId").GetGuid());
+        Assert.Equal("not-sent", history.RootElement.GetProperty("notificationStatus").GetString());
+        Assert.Equal(0, CliApplication.Run(["list", "--data-dir", directory.Path], output, error));
+    }
+
+    [Fact]
+    public void LegacyStateDryRunBackfillsOnlyInMemoryWithoutTouchingJsonFiles()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        string statePath = Path.Combine(directory.Path, "state.json");
+        File.WriteAllText(statePath, System.Text.Json.JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1,
+            assignments = new[] { new
+            {
+                year = 2026, runId = Guid.NewGuid(), notificationStatus = "not-sent",
+                mapping = Annual(2026, 1).Mapping
+            } }
+        }, new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase }));
+        var before = Directory.GetFiles(directory.Path, "*.json", SearchOption.AllDirectories)
+            .ToDictionary(p => p, File.ReadAllText);
+        var sender = new FakeSender();
+
+        var result = RunWithInput(new JsonStateStore(directory.Path), null, sender,
+            "generate", "--year", "2026", "--dry-run", "--force", "--data-dir", directory.Path);
+
+        Assert.Equal(0, result.Code);
+        Assert.Contains(" -> ", result.Output);
+        Assert.DoesNotContain("Are you sure?", result.Output);
+        Assert.All(before, pair => Assert.Equal(pair.Value, File.ReadAllText(pair.Key)));
+        Assert.Equal(before.Keys.OrderBy(p => p),
+            Directory.GetFiles(directory.Path, "*.json", SearchOption.AllDirectories).OrderBy(p => p));
+        Assert.False(File.Exists(Path.Combine(directory.Path, "regeneration.lock")));
+        Assert.Equal(0, sender.Prepares);
+        Assert.Equal(0, sender.Calls);
+    }
+
+    [Theory]
+    [InlineData(2025, null, "sent")]
+    [InlineData(2026, null, "sent")]
+    [InlineData(2027, null, "not-sent")]
+    [InlineData(2026, "not-sent", "not-sent")]
+    [InlineData(2027, "sent", "sent")]
+    public void HistoryBackfillsLegacyYearsButPreservesExplicitRunStatus(int year, string status, string expected)
+    {
+        var annual = Annual(year, 1);
+        using var file = new SyntheticFile(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            year, runId = annual.RunId, mapping = annual.Mapping, notificationStatus = status
+        }));
+        var store = Configured();
+
+        Assert.Equal(0, Run(store, "import", "--year", year.ToString(), "--file", file.Path).Code);
+        var saved = Assert.Single(store.State.Assignments);
+        Assert.Equal(expected, saved.NotificationStatus);
+        Assert.Equal(annual.RunId, saved.RunId);
     }
 
     [Fact]
@@ -674,7 +1014,7 @@ public sealed class CliApplicationTests
         Assert.DoesNotContain("synthetic-password", File.ReadAllText(Path.Combine(directory.Path, "state.json")));
         Assert.Equal(0, sender.Prepares);
         Assert.Equal(0, sender.Calls);
-        Assert.Equal(1, CliApplication.Run(
+        Assert.Equal(0, CliApplication.Run(
             ["generate", "--data-dir", directory.Path, "--year", "2026", "--dry-run"],
             output, error));
         Assert.Equal(saved.Revision, new JsonStateStore(directory.Path).Load().Revision);
@@ -748,11 +1088,153 @@ public sealed class CliApplicationTests
         Assert.Equal(annual.RunId, store.State.Assignments.Single(a => a.Year == 2025).RunId);
     }
 
+    [Theory]
+    [InlineData("sent")]
+    [InlineData("started")]
+    public void StandaloneDeliveryStatusCannotBeDowngradedByUnemailedState(string status)
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var store = Configured();
+        var annual = Annual(2026, 1);
+        store.State.Assignments.Add(annual);
+        File.WriteAllText(Path.Combine(directory.Path, "years", "2026.json"),
+            System.Text.Json.JsonSerializer.Serialize(new
+            {
+                year = annual.Year, runId = annual.RunId, mapping = annual.Mapping, notificationStatus = status
+            }));
+
+        var result = RunWithInput(store, "yes", new FakeSender(),
+            "generate", "--year", "2026", "--force", "--data-dir", directory.Path);
+
+        Assert.Equal(1, result.Code);
+        Assert.Contains("conflicts", result.Error);
+        Assert.Equal(0, store.Saves);
+        Assert.Same(annual, Assert.Single(store.State.Assignments));
+        Assert.Null(annual.OverriddenByRunId);
+    }
+
+    [Theory]
+    [InlineData("yes", false)]
+    [InlineData("yes", true)]
+    [InlineData(null, true)]
+    [InlineData("no", false)]
+    public void ForceKeepsDirectoryHistoryAndDurableStateConsistent(string answer, bool dryRun)
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var store = new JsonStateStore(directory.Path);
+        var initial = Configured().State;
+        var original = Annual(2026, 1);
+        original.NotificationStatus = "sent";
+        initial.Assignments.Add(original);
+        store.Save(initial);
+        string historyPath = Path.Combine(directory.Path, "years", "2026.json");
+        File.WriteAllText(historyPath,
+            System.Text.Json.JsonSerializer.Serialize(new { mapping = original.Mapping }));
+        string historyBefore = File.ReadAllText(historyPath);
+        string stateBefore = File.ReadAllText(Path.Combine(directory.Path, "state.json"));
+        string configBefore = File.ReadAllText(Path.Combine(directory.Path, "config.json"));
+        string previousBefore = File.ReadAllText(Path.Combine(directory.Path, "years", "2025.json"));
+        var args = new List<string>
+            { "generate", "--year", "2026", "--exclude-years", "2", "--force", "--data-dir", directory.Path };
+        if (dryRun) args.Add("--dry-run");
+        var sender = new FakeSender();
+
+        var result = RunWithInput(store, answer, sender, args.ToArray());
+
+        Assert.Equal(dryRun || answer == "yes" ? 0 : 1, result.Code);
+        var persisted = store.Load();
+        var saved = Assert.Single(persisted.Assignments, a => a.Year == 2026 && !a.OverriddenByRunId.HasValue);
+        if (dryRun || answer != "yes")
+        {
+            Assert.Equal(stateBefore, File.ReadAllText(Path.Combine(directory.Path, "state.json")));
+            Assert.Equal(historyBefore, File.ReadAllText(historyPath));
+            Assert.Equal(original.RunId, saved.RunId);
+            Assert.Equal("sent", saved.NotificationStatus);
+        }
+        else
+        {
+            Assert.NotEqual(original.RunId, saved.RunId);
+            Assert.Equal("not-sent", saved.NotificationStatus);
+            var retained = Assert.Single(persisted.Assignments, a => a.RunId == original.RunId);
+            Assert.Equal("sent", retained.NotificationStatus);
+            Assert.Equal(saved.RunId, retained.OverriddenByRunId);
+            Assert.Equal(original.Mapping.Select(p => (p.Person, p.Has)),
+                retained.Mapping.Select(p => (p.Person, p.Has)));
+            Assert.Equal(Annual(2026, 3).Mapping.Select(p => (p.Person, p.Has)),
+                saved.Mapping.OrderBy(p => p.Person).Select(p => (p.Person, p.Has)));
+            using var history = System.Text.Json.JsonDocument.Parse(File.ReadAllText(historyPath));
+            Assert.Equal(saved.Mapping.Select(p => (p.Person, p.Has)),
+                history.RootElement.GetProperty("mapping").EnumerateArray()
+                    .Select(p => (p.GetProperty("person").GetString(), p.GetProperty("has").GetString())));
+        }
+        Assert.Equal(configBefore, File.ReadAllText(Path.Combine(directory.Path, "config.json")));
+        Assert.Equal(previousBefore, File.ReadAllText(Path.Combine(directory.Path, "years", "2025.json")));
+        Assert.Empty(Directory.GetFiles(directory.Path, ".history.*"));
+        Assert.Equal(0, sender.Calls);
+        Assert.Equal(0, RunWithInput(store, null, sender,
+            "show", "--year", "2026", "--data-dir", directory.Path).Code);
+    }
+
+    [Fact]
+    public void FailedForceSaveRestoresOriginalHistoryFileAndAssignments()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var store = Configured();
+        var original = Annual(2026, 1);
+        original.NotificationStatus = "sent";
+        store.State.Assignments.Add(original);
+        store.FailOnSave = 1;
+        string historyPath = Path.Combine(directory.Path, "years", "2026.json");
+        File.WriteAllText(historyPath,
+            System.Text.Json.JsonSerializer.Serialize(new { mapping = original.Mapping }));
+        string historyBefore = File.ReadAllText(historyPath);
+
+        var result = RunWithInput(store, "yes", new FakeSender(), "generate", "--year", "2026",
+            "--exclude-years", "2", "--force", "--data-dir", directory.Path);
+
+        Assert.Equal(1, result.Code);
+        Assert.Equal(historyBefore, File.ReadAllText(historyPath));
+        Assert.Same(original, store.State.Assignments.Single(a => a.Year == 2026));
+        Assert.Equal("sent", original.NotificationStatus);
+        Assert.Empty(Directory.GetFiles(directory.Path, ".history.*"));
+    }
+
+    [Fact]
+    public void ConcurrentRegenerationLockPreventsForcedReplacementBeforeSavingState()
+    {
+        using var directory = new SyntheticDirectory();
+        WriteDirectoryData(directory.Path);
+        var store = Configured();
+        var original = Annual(2026, 1);
+        store.State.Assignments.Add(original);
+        string historyPath = Path.Combine(directory.Path, "years", "2026.json");
+        File.WriteAllText(historyPath,
+            System.Text.Json.JsonSerializer.Serialize(new { mapping = original.Mapping }));
+        string historyBefore = File.ReadAllText(historyPath);
+        using (var regenerationLock = new FileStream(Path.Combine(directory.Path, "regeneration.lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            var result = RunWithInput(store, "yes", new FakeSender(), "generate", "--year", "2026",
+                "--exclude-years", "2", "--force", "--data-dir", directory.Path);
+            Assert.Equal(1, result.Code);
+            Assert.Contains(Path.Combine(directory.Path, "regeneration.lock"), result.Error);
+            Assert.Equal(0, store.Saves);
+            Assert.Same(original, store.State.Assignments.Single(a => a.Year == 2026));
+        }
+        Assert.Equal(historyBefore, File.ReadAllText(historyPath));
+        Assert.Empty(Directory.GetFiles(directory.Path, ".history.*"));
+    }
+
     [Fact]
     public void DirectoryNotifyUsesDefaultConfigurationAndPersistsStatusBeforeFakeDelivery()
     {
         using var directory = new SyntheticDirectory();
         WriteDirectoryData(directory.Path);
+        File.WriteAllText(Path.Combine(directory.Path, "years", "2025.json"),
+            System.Text.Json.JsonSerializer.Serialize(Annual(2025, 1)));
         var store = new JsonStateStore(directory.Path);
         var sender = new FakeSender
         {
@@ -774,6 +1256,8 @@ public sealed class CliApplicationTests
     {
         using var directory = new SyntheticDirectory();
         WriteDirectoryData(directory.Path);
+        File.WriteAllText(Path.Combine(directory.Path, "years", "2025.json"),
+            System.Text.Json.JsonSerializer.Serialize(Annual(2025, 1)));
         using var output = new StringWriter();
         using var error = new StringWriter();
         Assert.Equal(1, CliApplication.Run(
@@ -879,9 +1363,26 @@ public sealed class CliApplicationTests
     private static (int Code, string Output, string Error) Run(MemoryStore store,
         INotificationSender sender, params string[] args)
     {
+        using var directory = args.Contains("notify") && !args.Contains("--data-dir") ? new SyntheticDirectory() : null;
+        if (directory != null)
+            args = [.. args, "--data-dir", directory.Path];
         using var output = new StringWriter();
         using var error = new StringWriter();
         int code = CliApplication.Run(args, output, error, store, sender, () => new DateTime(2026, 12, 1));
+        return (code, output.ToString(), error.ToString());
+    }
+
+    private static (int Code, string Output, string Error) RunWithInput(IStateStore store,
+        string answer, INotificationSender sender, params string[] args)
+    {
+        using var directory = args.Contains("notify") && !args.Contains("--data-dir") ? new SyntheticDirectory() : null;
+        if (directory != null)
+            args = [.. args, "--data-dir", directory.Path];
+        using var input = new StringReader(answer == null ? "" : answer + Environment.NewLine);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        int code = CliApplication.Run(args, output, error, store, sender,
+            () => new DateTime(2026, 12, 1), input);
         return (code, output.ToString(), error.ToString());
     }
 

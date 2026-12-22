@@ -79,8 +79,10 @@ zero-based list indexes where applicable. Diagnostics never echo participant
 details, credentials, raw JSON values or underlying file/SMTP exception messages.
 
 Generated assignments and notification status are stored atomically in
-`state.json` in the same directory; input files are never modified. Read-only
-commands and dry runs do not persist imported history (its run IDs become
+`state.json` in the same directory. Replacing a run also updates its existing
+`years\YYYY.json`; successful notification creates or updates that standalone
+file. Configuration files are never modified. Read-only commands and dry runs
+do not persist imported history (its run IDs become
 durable on the next successful write). SMTP credentials stay only in
 `config.json`, not state. Email settings are validated only during explicit
 notification preflight. `notify --file PATH` can override the directory's
@@ -133,7 +135,36 @@ History imports use
 `{"mapping":[{"person":"Alex","has":"Blair"},{"person":"Blair","has":"Casey"},{"person":"Casey","has":"Alex"}]}`.
 Each participant must appear exactly once as giver and recipient; self-pairs
 are invalid. Historical participants may differ from the current configuration.
-An existing year cannot be imported again, regenerated, or dry-run rerolled.
+An existing year cannot be imported again. A run whose notification status is
+`not-sent` can be regenerated normally. Runs marked `sent` or `started` (delivery
+may have occurred) require `--force` and confirmation:
+
+```powershell
+christmas-randomizer generate --year 2026 --force
+```
+
+Confirm with `y` or `yes` at the prompt; any other response, including end of
+input, cancels without replacing assignments. Every replacement gets a new
+run ID and starts with notification status `not-sent`. The old run's mapping,
+run ID and notification status are retained in state, with `overriddenByRunId`
+pointing to the subsequent run. Previously sent emails cannot be recalled;
+generation itself never sends email. An existing `years\YYYY.json` in the
+data directory is replaced as well as saved state.
+`--dry-run`, with or without `--force`, always allows a preview of an existing
+year without confirmation, regardless of email status. It only computes in
+memory and prints the candidate: state and year files remain unchanged, and no
+email is sent. All normal restrictions and history
+requirements still apply. Regeneration samples afresh, so the new mapping may
+coincidentally match the old one.
+
+Legacy saved runs through **2026 inclusive** are backfilled to `sent`, because
+those emails were delivered using the previous software. This one-time state
+migration is applied in memory on load and persisted on the next successful
+write, never by a read-only command or dry run. The state marker
+`emailStatusBackfilledThroughYear: 2026` prevents newly generated runs for those
+years from being relabeled. Mapping-only legacy year files/imports through
+2026 also default to `sent`; newer years default to `not-sent`. Explicit
+notification status and run IDs in standalone year files/imports are preserved.
 
 Generation defaults to the current **local calendar year**. `--exclude-years 1`
 (the default) excludes exactly Y-1; `--exclude-years 2` excludes exactly Y-1 and
@@ -146,6 +177,8 @@ run or deliberately incomplete history use `--allow-missing-history`.
 email. Normal generation saves the complete mapping first and prints only
 metadata. Assignment details appear only with explicit `show --year YEAR` or
 `--dry-run`. `list` prints years, counts, run IDs and notification status.
+`show`, `list`, `notify` and calendar-history exclusions use only current runs;
+overridden runs remain in state for audit.
 Unknown, duplicate, incomplete or inappropriate arguments fail with a nonzero
 exit code.
 
@@ -187,11 +220,21 @@ succeed. Any delivery failure, interruption, or uncertain final save leaves
 resolution requires checking actual deliveries before any deliberate state
 repair. SMTP cannot guarantee exactly-once delivery.
 
+After successful delivery and the durable `sent` status update, notification
+atomically writes `years\YYYY.json` in the data directory. This standalone file
+contains the current run's `year`, `runId`, `mapping` and `notificationStatus`,
+so reloading it preserves the association between assignments and delivery.
+If exporting the file fails after delivery, state remains `sent`, the command
+reports the export failure, and retrying will not send email again.
+
 ## State and tests
 
 The credential-free camelCase state has schema version `1`, a revision for
 optimistic concurrency, `configuration` (`names` and `restrictions`), and
-`assignments` (`year`, `runId`, `mapping`, `notificationStatus`). Participant
+`assignments` (`year`, `runId`, `mapping`, `notificationStatus`, and optional
+`overriddenByRunId`). Only one run per year is current; override links preserve
+the replacement chain. `emailStatusBackfilledThroughYear` records the legacy
+email-status migration. Participant
 emails and assignment details are still private data: protect and back up the
 per-user state directory. State persistence validates data and uses atomic
 replacement; do not modify state concurrently with a command.
