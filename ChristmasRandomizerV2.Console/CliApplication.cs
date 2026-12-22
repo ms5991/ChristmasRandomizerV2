@@ -45,7 +45,7 @@ public static class CliApplication
                     Assignments are printed only by show or generate --dry-run.
                     Email is never automatic. Unemailed runs can be regenerated.
                     Sent/started runs require --force and confirmation to replace.
-                    Old runs retain notification status and link to their replacement.
+                    Unemailed runs are discarded; sent/started runs retain an audit link.
                     --dry-run always previews without confirmation, saving or email.
                     Notify reads SMTP settings from the file's nested email object.
                     """);
@@ -326,7 +326,9 @@ public static class CliApplication
         if (!dryRun && options.Has("--force"))
         {
             output.Write($"Regenerate {year} and replace any existing assignments and year file? " +
-                "The old run and its notification status will be retained. " +
+                (existing != null && existing.NotificationStatus != "not-sent"
+                    ? "The old run and its notification status will be retained. "
+                    : "Any old unemailed run will be discarded. ") +
                 "The new run starts as not-sent; previously sent email cannot be recalled. Are you sure? [y/N] ");
             output.Flush();
             string answer = input.ReadLine()?.Trim();
@@ -353,13 +355,16 @@ public static class CliApplication
             Print(annual, output);
             return;
         }
+        bool discardExisting = existing?.NotificationStatus == "not-sent";
         var replacement = new StateSnapshot
         {
             SchemaVersion = state.SchemaVersion,
             Revision = state.Revision,
             EmailStatusBackfilledThroughYear = state.EmailStatusBackfilledThroughYear,
             Configuration = state.Configuration,
-            Assignments = state.Assignments.Select(a => a == existing ? new AnnualAssignment
+            Assignments = state.Assignments.Where(a => !discardExisting || a != existing)
+                .Select(a => a == existing ||
+                    (discardExisting && a.OverriddenByRunId == existing.RunId) ? new AnnualAssignment
             {
                 Year = a.Year,
                 RunId = a.RunId,

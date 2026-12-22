@@ -136,7 +136,8 @@ History imports use
 Each participant must appear exactly once as giver and recipient; self-pairs
 are invalid. Historical participants may differ from the current configuration.
 An existing year cannot be imported again. A run whose notification status is
-`not-sent` can be regenerated normally. Runs marked `sent` or `started` (delivery
+`not-sent` can be regenerated normally; its previous unsent run is discarded,
+not archived. Runs marked `sent` or `started` (delivery
 may have occurred) require `--force` and confirmation:
 
 ```powershell
@@ -145,9 +146,11 @@ christmas-randomizer generate --year 2026 --force
 
 Confirm with `y` or `yes` at the prompt; any other response, including end of
 input, cancels without replacing assignments. Every replacement gets a new
-run ID and starts with notification status `not-sent`. The old run's mapping,
-run ID and notification status are retained in state, with `overriddenByRunId`
-pointing to the subsequent run. Previously sent emails cannot be recalled;
+run ID and starts with notification status `not-sent`. For `sent` or `started`
+runs, the old mapping, run ID and notification status are retained in state,
+with `overriddenByRunId` pointing to the replacement. If an unsent replacement
+is regenerated again, archived runs link to its new replacement instead.
+Previously sent emails cannot be recalled;
 generation itself never sends email. An existing `years\YYYY.json` in the
 data directory is replaced as well as saved state.
 `--dry-run`, with or without `--force`, always allows a preview of an existing
@@ -233,7 +236,8 @@ The credential-free camelCase state has schema version `1`, a revision for
 optimistic concurrency, `configuration` (`names` and `restrictions`), and
 `assignments` (`year`, `runId`, `mapping`, `notificationStatus`, and optional
 `overriddenByRunId`). Only one run per year is current; override links preserve
-the replacement chain. `emailStatusBackfilledThroughYear` records the legacy
+the replacement chain for sent/started runs, skipping discarded unsent runs.
+`emailStatusBackfilledThroughYear` records the legacy
 email-status migration. Participant
 emails and assignment details are still private data: protect and back up the
 per-user state directory. State persistence validates data and uses atomic

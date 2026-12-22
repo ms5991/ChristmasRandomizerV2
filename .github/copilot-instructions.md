@@ -15,8 +15,9 @@
   20. Preserve uniformity, required mappings and impossible-input behavior.
 - Core.Persistence owns schema-v1 DTOs, `IStateStore` and `JsonStateStore`.
   State uses camelCase, an optimistic revision and atomic replacement. Annual
-  mappings have year, run ID and notification status. Replaced runs remain
-  in assignments with `overriddenByRunId`; exactly one current run per year.
+  mappings have year, run ID and notification status. Replaced sent/started runs
+  remain in assignments with `overriddenByRunId`; unsent runs are discarded.
+  Exactly one current run per year.
   Override links must resolve within the same year without cycles.
 - Legacy Core loader/email APIs are not the CLI execution path. Configuration
   imports accept legacy names/restrictions but do not persist the top-level SMTP
@@ -40,9 +41,10 @@
   Y-1/Y-2, unioned with directional explicit restrictions, ignoring departed
   historical participants. Missing years require explicit
   `--allow-missing-history`.
-- Unemailed (`not-sent`) runs may be regenerated normally. Replacing a `sent`
-  or `started` run requires `--force`, confirmed with `y` or `yes`. Retain
-  replaced mappings and delivery status with a link to the new run; new runs
+- Unemailed (`not-sent`) runs may be regenerated normally without archiving
+  the old run; redirect any incoming override links to the replacement.
+  Replacing a `sent` or `started` run requires `--force`, confirmed with `y`
+  or `yes`. Retain those mappings and delivery status with a link to the new run; new runs
   start `not-sent`. Replace an existing `years\YYYY.json` too. Only current
   runs participate in show/list/notify and calendar exclusions.
 - Dry runs are allowed for existing years regardless of delivery status and

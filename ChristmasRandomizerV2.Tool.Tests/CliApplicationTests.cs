@@ -97,7 +97,7 @@ public sealed class CliApplicationTests
     }
 
     [Fact]
-    public void UnemailedRunsCanBeReplacedWithoutForceAndRetainTheFullOverrideChain()
+    public void UnemailedRunsAreDiscardedWhenReplacedWithoutForce()
     {
         var store = Configured();
         store.State.Assignments.Add(Annual(2024, 2));
@@ -114,13 +114,10 @@ public sealed class CliApplicationTests
         }
 
         var runs = store.State.Assignments.Where(a => a.Year == 2026).ToList();
-        Assert.Equal(3, runs.Count);
-        Assert.Equal(original.RunId, runs[0].RunId);
-        Assert.Equal(runs[1].RunId, runs[0].OverriddenByRunId);
-        Assert.Equal(runs[2].RunId, runs[1].OverriddenByRunId);
-        Assert.Null(runs[2].OverriddenByRunId);
-        Assert.All(runs, a => Assert.Equal("not-sent", a.NotificationStatus));
-        Assert.Equal(original.Mapping, runs[0].Mapping);
+        var current = Assert.Single(runs);
+        Assert.NotEqual(original.RunId, current.RunId);
+        Assert.Null(current.OverriddenByRunId);
+        Assert.Equal("not-sent", current.NotificationStatus);
         Assert.Equal(2, store.Saves);
     }
 
@@ -149,11 +146,16 @@ public sealed class CliApplicationTests
         Assert.Equal(Annual(2026, 3).Mapping.Select(p => (p.Person, p.Has)),
             replacement.Mapping.OrderBy(p => p.Person).Select(p => (p.Person, p.Has)));
         Assert.Same(previous, store.State.Assignments.Single(a => a.Year == 2025));
-        Assert.Equal(4, store.State.Assignments.Count);
-        var retained = Assert.Single(store.State.Assignments, a => a.RunId == original.RunId);
-        Assert.Equal(replacement.RunId, retained.OverriddenByRunId);
-        Assert.Equal(status, retained.NotificationStatus);
-        Assert.Equal(original.Mapping, retained.Mapping);
+        Assert.Equal(status == "not-sent" ? 3 : 4, store.State.Assignments.Count);
+        if (status == "not-sent")
+            Assert.DoesNotContain(store.State.Assignments, a => a.RunId == original.RunId);
+        else
+        {
+            var retained = Assert.Single(store.State.Assignments, a => a.RunId == original.RunId);
+            Assert.Equal(replacement.RunId, retained.OverriddenByRunId);
+            Assert.Equal(status, retained.NotificationStatus);
+            Assert.Equal(original.Mapping, retained.Mapping);
+        }
         Assert.Null(original.OverriddenByRunId);
         Assert.Equal(1, store.Saves);
         Assert.Contains("Are you sure?", result.Output);
@@ -766,8 +768,10 @@ public sealed class CliApplicationTests
         Assert.Equal(1, sender.Calls);
     }
 
-    [Fact]
-    public void NotificationThenRegenerationPreservesAuditAndYearFileWithoutExplicitDirectory()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NotificationThenRegenerationPreservesAuditAndYearFile(bool explicitDirectory)
     {
         using var directory = new SyntheticDirectory();
         var store = new JsonStateStore(directory.Path);
@@ -784,15 +788,21 @@ public sealed class CliApplicationTests
         Assert.Equal(0, CliApplication.Run(
             ["generate", "--year", "2026", "--force", "--allow-missing-history"],
             output, error, store, input: confirmation));
-        Assert.Equal(0, CliApplication.Run(
-            ["generate", "--year", "2026", "--allow-missing-history"], output, error, store));
+        var generateArgs = new List<string>
+            { "generate", "--year", "2026", "--allow-missing-history" };
+        if (explicitDirectory) generateArgs.AddRange(["--data-dir", directory.Path]);
+        for (int i = 0; i < 2; i++)
+            Assert.Equal(0, CliApplication.Run(generateArgs.ToArray(), output, error, store));
 
         var saved = store.Load();
-        Assert.Equal(3, saved.Assignments.Count);
+        Assert.Equal(2, saved.Assignments.Count);
         var archived = Assert.Single(saved.Assignments, a => a.RunId == original.RunId);
         Assert.Equal("sent", archived.NotificationStatus);
         Assert.NotNull(archived.OverriddenByRunId);
         var current = Assert.Single(saved.Assignments, a => !a.OverriddenByRunId.HasValue);
+        Assert.Equal(current.RunId, archived.OverriddenByRunId);
+        Assert.Equal(original.Mapping.Select(p => (p.Person, p.Has)),
+            archived.Mapping.Select(p => (p.Person, p.Has)));
         Assert.Equal("not-sent", current.NotificationStatus);
         using var history = System.Text.Json.JsonDocument.Parse(
             File.ReadAllText(Path.Combine(directory.Path, "years", "2026.json")));
