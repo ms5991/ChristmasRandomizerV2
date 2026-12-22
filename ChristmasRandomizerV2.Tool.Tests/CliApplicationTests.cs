@@ -19,8 +19,38 @@ public sealed class CliApplicationTests
         Assert.DoesNotContain(generated.Mapping, p => p.Person == "A" && p.Has == "B");
         Assert.DoesNotContain(generated.Mapping, p => p.Person == "A" && p.Has == "C");
         Assert.Contains(generated.Mapping, p => p.Person == "A" && p.Has == "D");
+        Assert.StartsWith("Possible valid assignments: 1" + Environment.NewLine, result.Output);
         Assert.DoesNotContain(" -> ", result.Output);
         Assert.Equal(1, store.Saves);
+    }
+
+    [Theory]
+    [InlineData(0, false, 9)]
+    [InlineData(1, false, 2)]
+    [InlineData(2, false, 1)]
+    [InlineData(0, true, 9)]
+    [InlineData(1, true, 2)]
+    [InlineData(2, true, 1)]
+    public void GenerationPrintsExactCountForSelectedHistoryBeforeResults(int historyYears, bool dryRun, int expected)
+    {
+        var store = Configured();
+        store.State.Assignments.Add(Annual(2024, 2));
+        if (historyYears > 0)
+            store.State.Assignments.Add(Annual(2025, 1));
+        var args = new List<string>
+        {
+            "generate", "--year", "2026", "--allow-missing-history",
+            "--exclude-years", historyYears == 2 ? "2" : "1"
+        };
+        if (dryRun) args.Add("--dry-run");
+
+        var result = Run(store, args.ToArray());
+
+        Assert.Equal(0, result.Code);
+        using var lines = new StringReader(result.Output);
+        Assert.Equal($"Possible valid assignments: {expected}", lines.ReadLine());
+        Assert.StartsWith(dryRun ? "Dry run:" : "Saved 2026:", lines.ReadLine());
+        Assert.Equal(dryRun ? 0 : 1, store.Saves);
     }
 
     [Fact]
@@ -284,6 +314,8 @@ public sealed class CliApplicationTests
 
         Assert.Equal(1, result.Code);
         Assert.Contains(impossible ? "No valid assignment" : "Missing history", result.Error);
+        if (impossible)
+            Assert.Contains("Possible valid assignments: 0" + Environment.NewLine, result.Output);
         Assert.Same(original, Assert.Single(store.State.Assignments));
         Assert.Equal(0, store.Saves);
     }

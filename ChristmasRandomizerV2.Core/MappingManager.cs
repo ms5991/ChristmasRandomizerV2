@@ -35,9 +35,19 @@ namespace ChristmasRandomizerV2.Core
         /// than 20 participants without required assignments throw InvalidOperationException.
         /// </summary>
         public Mapping Generate(ISet<Person> people, Restrictions restrictions)
+            => Generate(people, restrictions, null);
+
+        /// <summary>
+        /// Reports the exact number of valid assignments once, before any random
+        /// selection, then samples using the same cached completion counts.
+        /// Reports zero before throwing for impossible assignments.
+        /// </summary>
+        public Mapping Generate(ISet<Person> people, Restrictions restrictions,
+            Action<BigInteger> reportCompletionCount)
         {
             var problem = new CompletionProblem(people, restrictions);
             BigInteger total = problem.Count(problem.FullMask);
+            reportCompletionCount?.Invoke(total);
             if (total.IsZero)
                 throw new InvalidOperationException("No complete valid gift assignment exists.");
 

@@ -38,6 +38,51 @@ public class MappingManagerTests
         Assert.Throws<InvalidOperationException>(() => Manager().Generate(single, new Restrictions(single)));
     }
 
+    [Fact]
+    public void CompletionCountIsReportedOnceBeforeAnyRandomSelection()
+    {
+        var people = People(4);
+        var restrictions = new Restrictions(people);
+        int reports = 0;
+        var manager = new MappingManager(null, _ =>
+        {
+            Assert.Equal(1, reports);
+            return BigInteger.Zero;
+        });
+
+        var mapping = manager.Generate(people, restrictions, total =>
+        {
+            Assert.Equal(0, reports++);
+            Assert.Equal(new BigInteger(9), total);
+        });
+
+        Assert.Equal(1, reports);
+        AssertValid(mapping, people, restrictions);
+    }
+
+    [Fact]
+    public void ImpossibleAssignmentsReportZeroWithoutRandomSelection()
+    {
+        var people = People(1);
+        int reports = 0;
+        bool selected = false;
+        var manager = new MappingManager(null, _ =>
+        {
+            selected = true;
+            return BigInteger.Zero;
+        });
+
+        Assert.Throws<InvalidOperationException>(() =>
+            manager.Generate(people, new Restrictions(people), total =>
+            {
+                reports++;
+                Assert.Equal(BigInteger.Zero, total);
+            }));
+
+        Assert.Equal(1, reports);
+        Assert.False(selected);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -175,7 +220,8 @@ public class MappingManagerTests
         for (int n = 2; n <= people.Count; n++)
             (previous, current) = (current, (n - 1) * (current + previous));
         Assert.Equal(current, Manager().CountCompletions(people, restrictions));
-        AssertValid(Manager().Generate(people, restrictions), people, restrictions);
+        AssertValid(Manager().Generate(people, restrictions,
+            total => Assert.Equal(current, total)), people, restrictions);
     }
 
     [Fact]

@@ -188,8 +188,13 @@ exit code.
 ### Uniformity and limits
 
 The Core generator samples uniformly among all feasible complete assignments
-using exact completion counts, rather than shuffled retries. The exponential
-dynamic program is intentionally capped at **20 residual participants** after
+using exact completion counts, rather than shuffled retries. Before sampling,
+`generate` (including `--dry-run`) prints `Possible valid assignments: N` for
+the current participants, explicit restrictions and selected calendar-year
+exclusions. Impossible constraints print a count of zero and fail without saving.
+Counting uses memoized subsets, not enumeration of complete assignments, and
+generation reuses those cached counts rather than computing them twice.
+The exponential dynamic program is intentionally capped at **20 residual participants** after
 required assignments are removed. This favors auditable exact uniformity for
 small groups over large-group scalability. Impossible constraints fail without
 saving a partial mapping.
